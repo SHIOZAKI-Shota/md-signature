@@ -29,7 +29,11 @@ func newRevokeCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "revoke <file> --list <list.md>",
 		Short: "Add your signatures in a file to your revocation list and sign the list",
-		Args:  cobra.ExactArgs(1),
+		Long: `Adds your signatures in <file> to the revocation list and signs the list with the
+same method and signer. Publish the list at the revocation_url your signatures carry.`,
+		Example: `  mdsig revoke contract.md --list revoked.md -s github.com/alice
+  mdsig revoke contract.md --list revoked.md -s github.com/alice --index 2`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runRevoke(o, args[0])
 		},
@@ -53,7 +57,7 @@ func readTextFile(path string) (text string, ok bool, err error) {
 		return "", false, nil
 	}
 	if err != nil {
-		return "", false, exitf(exitIO, "%v", err)
+		return "", false, ioErr(err)
 	}
 	if !utf8.Valid(b) {
 		return "", false, exitf(exitFail, "%s", i18n.T("file.not_utf8", path))
@@ -229,7 +233,7 @@ func signPgpRevocation(o *revokeOptions, so *signOptions, key *pgpKeyChoice, fil
 
 func finishRevoke(o *revokeOptions, file, list string, indexes, urls []string, added int) error {
 	if err := writeAtomic(o.list, []byte(list)); err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 
 	fmt.Fprintln(stderr, i18n.T("revoke.done", strings.Join(indexes, ", "), file, o.list, added))

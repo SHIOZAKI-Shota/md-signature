@@ -66,8 +66,12 @@ mdsig sign contract.md -m dns -s example.com --selector 2026 -k ~/.mdsig/example
 mdsig verify contract.md
 mdsig render contract.md -o contract.html
 
-# 引数なしで実行すると対話メニューを起動（LANG=ja_JP.UTF-8 なら日本語表示）
+# 引数なしで実行すると対話メニューを起動（LANG=ja_JP.UTF-8 なら、ヘルプを含めて日本語表示）
 mdsig
+mdsig sign --help
+
+# Tab 補完を有効化（bash、fish、PowerShell も同様。設定方法は mdsig completion zsh --help）
+source <(mdsig completion zsh)
 ```
 
 ```sh

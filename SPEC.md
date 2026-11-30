@@ -1147,6 +1147,12 @@ condition 5 is **unsupported** (code `unsupported-alg`).
 signature. SHA-1 is still used, as each standard specifies, to compute v4 key
 fingerprints, the checksum that protects v4 secret keys, and WKD addresses.
 
+**On key types.** The length of the signature packet depends on the key type.
+With an Ed25519 key, `sig` is about 160 base64 characters; with a 2048-bit RSA
+key it is about 420, and with a 4096-bit RSA key about 760. Blocks stay at the
+end of the document and accumulate with each co-signature, so an Ed25519 key
+suits a signer who is creating a new key.
+
 **Verifier.** The block's signature is valid only if OpenPGP signature
 verification [RFC9580, Section 5.2.4] with the signed payload as input succeeds
 with the key obtained by the procedure in Section 4.3 (the primary key or

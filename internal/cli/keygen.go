@@ -21,7 +21,9 @@ func newKeygenCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "keygen",
 		Short: "Generate an Ed25519 key pair (OpenSSH format)",
-		Args:  cobra.NoArgs,
+		Example: `  mdsig keygen
+  mdsig keygen -o ~/.ssh/mdsig_ed25519 -d example.com --selector 2026`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runKeygen(o)
 		},
@@ -53,7 +55,7 @@ func runKeygen(o *keygenOptions) error {
 		if errors.Is(err, fs.ErrExist) {
 			return exitf(exitIO, "%s", i18n.T("keygen.exists", err))
 		}
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	b64 := base64.StdEncoding.EncodeToString(pub)
 	w := stdout

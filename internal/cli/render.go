@@ -29,9 +29,10 @@ type renderOptions struct {
 func newRenderCmd() *cobra.Command {
 	o := &renderOptions{}
 	c := &cobra.Command{
-		Use:   "render <file>",
-		Short: "Verify a document and write its body and signature table as HTML",
-		Args:  cobra.ExactArgs(1),
+		Use:     "render <file>",
+		Short:   "Verify a document and write its body and signature table as HTML",
+		Example: `  mdsig render contract.md -o contract.html`,
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runRender(o, args[0])
 		},
@@ -120,7 +121,7 @@ func runRender(o *renderOptions, file string) error {
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	if !utf8.Valid(data) {
 		return exitf(exitFail, "%s", i18n.T("file.not_utf8", file))
@@ -134,10 +135,10 @@ func runRender(o *renderOptions, file string) error {
 	}
 	if o.out == "" {
 		if _, err := fmt.Fprint(stdout, page); err != nil {
-			return exitf(exitIO, "%v", err)
+			return ioErr(err)
 		}
 	} else if err := os.WriteFile(o.out, []byte(page), 0o644); err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	if code != exitOK {
 		return &exitError{code: code}

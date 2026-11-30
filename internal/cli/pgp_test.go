@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"mdsig.dev/mdsig"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,6 +110,9 @@ func TestSignPgpKeyFile(t *testing.T) {
 	}
 	if err := runSign(&signOptions{method: "pgp", pgpKey: frank, role: "author"}, doc); err != nil {
 		t.Fatal(err, errb.String())
+	}
+	if !strings.Contains(errb.String(), "gpg --quick-gen-key") {
+		t.Errorf("no RSA hint: %s", errb.String())
 	}
 	b, _ := os.ReadFile(doc)
 	for _, want := range []string{"signer: frank@example.org\n", "fpr: 275E2B9A1BC461282279D5335E7F0C0F098A2BC1\n", "alg: openpgp\n"} {
@@ -234,5 +238,21 @@ func TestRevokePgp(t *testing.T) {
 
 	if c := exitCode(runRevoke(&revokeOptions{list: p("rev3.md"), method: "tofu", signer: "x", pgpKey: dave}, p("doc.md"))); c != exitUsage {
 		t.Errorf("--pgp-key with tofu: %d", c)
+	}
+}
+
+func TestPgpSigAlgo(t *testing.T) {
+	for file, want := range map[string]int{"valid-pgp-gpg.md": 1, "pgp-revoked-malleated.md": 22, "pgp-v6-no-direct-key.md": 27} {
+		b, err := os.ReadFile(ex(file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := mdsig.ParseDocument(string(b)).Chain
+		if got := pgpSigAlgo(chain[0].Fields["sig"]); got != want {
+			t.Errorf("%s: %d, want %d", file, got, want)
+		}
+	}
+	if got := pgpSigAlgo("not base64"); got != 0 {
+		t.Errorf("garbage: %d", got)
 	}
 }

@@ -38,8 +38,10 @@ func newServeCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "serve",
 		Short: "Verify documents over HTTP (POST /v1/verify, POST /v1/tsa)",
-		Args:  cobra.NoArgs,
-		RunE:  func(cmd *cobra.Command, args []string) error { return runServe(o) },
+		Example: `  mdsig serve
+  mdsig serve --listen 127.0.0.1:8080 --allow-origin https://example.org`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error { return runServe(o) },
 	}
 	f := c.Flags()
 	f.StringVar(&o.listen, "listen", defaultListen, "address to listen on (host:port)")
@@ -110,7 +112,7 @@ func runServe(o *serveOptions) error {
 	select {
 	case err := <-done:
 		if !errors.Is(err, http.ErrServerClosed) {
-			return exitf(exitIO, "%v", err)
+			return ioErr(err)
 		}
 	case <-ctx.Done():
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)

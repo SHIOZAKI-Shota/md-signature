@@ -90,7 +90,9 @@ func newDirectoryCmd() *cobra.Command {
 	register := &cobra.Command{
 		Use:   "register",
 		Short: "Publish your Ed25519 key for an email address (confirmed by email)",
-		Args:  cobra.NoArgs,
+		Example: `  mdsig directory register --email alice@example.com
+  mdsig directory register --email alice@example.com -k ~/.ssh/mdsig_ed25519 --label laptop`,
+		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return runRegister(email, directory, keyPath, label)
 		},
@@ -103,7 +105,9 @@ func newDirectoryCmd() *cobra.Command {
 	remove := &cobra.Command{
 		Use:   "remove",
 		Short: "Ask a key directory to remove your keys (confirmed by email, or at once with --with-key)",
-		Args:  cobra.NoArgs,
+		Example: `  mdsig directory remove --email alice@example.com
+  mdsig directory remove --email alice@example.com --with-key`,
+		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if removeWith != "" {
 				if removeKey != "" {
@@ -152,7 +156,7 @@ func runTrust(action, url string) error {
 		s.list = slices.Delete(s.list, i, i+1)
 	}
 	if err := s.save(); err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	fmt.Fprintln(stderr, i18n.T(map[string]string{"add": "directory.added", "remove": "directory.removed"}[action], safeText(url)))
 	return nil

@@ -94,6 +94,7 @@ func interactiveTTY() bool { return isTTY(os.Stdin) && isTTY(os.Stdout) }
 var langFlag string
 
 func Execute() int {
+	presetLanguage(os.Args[1:])
 	root := newRootCmd()
 	err := root.Execute()
 	if err == nil {
@@ -106,8 +107,8 @@ func Execute() int {
 		}
 		return ee.code
 	}
-	fmt.Fprintln(stderr, "mdsig: "+err.Error())
-	fmt.Fprintln(stderr, "Run 'mdsig --help' for usage.")
+	fmt.Fprintln(stderr, "mdsig: "+localizeUsageError(err.Error()))
+	fmt.Fprintln(stderr, i18n.T("usage.hint"))
 	return exitUsage
 }
 
@@ -115,7 +116,15 @@ func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "mdsig",
 		Short: "Embedded, append-only signatures for Markdown documents",
-		Long:  "mdsig signs and verifies md-signature blocks embedded in Markdown files.\nRun without arguments on a terminal for an interactive menu.",
+		Long: `mdsig signs and verifies md-signature blocks embedded in Markdown files.
+Run without arguments on a terminal for an interactive menu.
+
+The language of messages and help follows --lang, MDSIG_LANG, then LANG.
+Format and guides: https://mdsig.dev/`,
+		Example: `  mdsig sign README.md -s github.com/alice    # sign with your SSH key on GitHub
+  mdsig verify README.md                      # check every signature
+  mdsig inspect README.md                     # print the blocks without the network
+  mdsig completion zsh --help                 # set up Tab completion`,
 		// the release and the signature format have separate version numbers
 		Version:       Version + " (format " + mdsig.SpecVersion + ")",
 		SilenceErrors: true,
@@ -137,19 +146,20 @@ func newRootCmd() *cobra.Command {
 	root.SetFlagErrorFunc(func(c *cobra.Command, err error) error { return err })
 	root.AddCommand(newSignCmd(), newVerifyCmd(), newInspectCmd(), newKeygenCmd(), newRevokeCmd(), newServeCmd(), newTimestampCmd(), newDirectoryCmd(), newKnownCmd(),
 		newRenderCmd(), newRequireCmd(), newMemberRecordCmd())
-	root.CompletionOptions.DisableDefaultCmd = true
+	localizeCommands(root)
+	addCompletions(root)
 	return root
 }
 
 func setupLanguage() error {
 	if langFlag != "" {
 		if _, ok := i18n.Parse(langFlag); !ok {
-			return exitf(exitUsage, "unsupported --lang %q (supported: en, ja)", langFlag)
+			return exitf(exitUsage, "%s", i18n.T("usage.bad_lang", langFlag))
 		}
 	}
 	l := i18n.Detect(langFlag)
-	// CLI_SPEC 7: non-TTY output is always English
-	if !stdoutIsTTY() {
+	// CLI_SPEC 7: non-TTY output is always English, except completion candidates
+	if !stdoutIsTTY() && !isCompletionRequest(os.Args[1:]) {
 		l = i18n.EN
 	}
 	i18n.Set(l)
@@ -316,7 +326,7 @@ func optionalValue(s string) error {
 		return nil
 	}
 	if e := mdsig.ValidateValue(s); e != "" {
-		return errors.New(e)
+		return errors.New(localize(e))
 	}
 	return nil
 }
@@ -491,7 +501,7 @@ func askSigner(o *signOptions) error {
 		}
 		// SPEC 3.4: checked as the block will carry it
 		if e := mdsig.CheckSignerID(o.method, mdsig.CanonicalSignerInput(o.method, s)); e != "" {
-			return errors.New(e)
+			return errors.New(localize(e))
 		}
 		return nil
 	})); err != nil {

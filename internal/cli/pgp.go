@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -238,11 +239,11 @@ func loadPgpKey(ctx context.Context, o *signOptions, now time.Time) (*pgpKeyChoi
 	if o.pgpKey != "" {
 		data, err := os.ReadFile(o.pgpKey)
 		if err != nil {
-			return nil, exitf(exitIO, "%v", err)
+			return nil, ioErr(err)
 		}
 		info, err := mdsig.ReadPGPSecretKey(data, now)
 		if err != nil {
-			return nil, exitf(exitIO, "%s: %v", o.pgpKey, err)
+			return nil, exitf(exitIO, "%s: %s", o.pgpKey, localize(err.Error()))
 		}
 		return &pgpKeyChoice{fpr: info.Fpr, keyAlg: info.KeyAlg, emails: info.Emails, file: info}, nil
 	}
@@ -309,7 +310,7 @@ func (c *pgpKeyChoice) signer(o *signOptions) (mdsig.PGPSigner, func(), error) {
 	if c.file.Protected {
 		p, err := pgpPassphrase(o.pgpKey)
 		if err != nil {
-			return nil, nil, exitf(exitIO, "%v", err)
+			return nil, nil, ioErr(err)
 		}
 		if p == nil {
 			p = []byte{}
@@ -319,7 +320,7 @@ func (c *pgpKeyChoice) signer(o *signOptions) (mdsig.PGPSigner, func(), error) {
 	s, err := mdsig.UnlockPGPSecretKey(c.file, pass, mdsig.PGPUnlockOptions{})
 	clear(pass)
 	if err != nil {
-		return nil, nil, exitf(exitIO, "%s: %v", o.pgpKey, err)
+		return nil, nil, exitf(exitIO, "%s: %s", o.pgpKey, localize(err.Error()))
 	}
 	return s, s.Dispose, nil
 }
@@ -404,4 +405,32 @@ func gpgKeyLabel(o *signOptions) string {
 		return i18n.T("sign.gpg_default_key")
 	}
 	return o.localUser
+}
+
+const pgpAlgoRSA = 1
+
+// CLI_SPEC 3.1: the public-key algorithm of the signature packet in a sig value (0 when it cannot be read)
+func pgpSigAlgo(sig string) int {
+	b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(strings.Join(strings.Fields(sig), ""), "base64:"))
+	if err != nil || len(b) < 2 {
+		return 0
+	}
+	var body []byte
+	switch {
+	case b[0] == 0xC2:
+		switch l := b[1]; {
+		case l < 192:
+			body = b[2:]
+		case l < 224:
+			body = b[min(3, len(b)):]
+		case l == 255:
+			body = b[min(6, len(b)):]
+		}
+	case b[0]&0xFC == 0x88 && b[0]&3 != 3:
+		body = b[min(1+[]int{1, 2, 4}[b[0]&3], len(b)):]
+	}
+	if len(body) < 3 {
+		return 0
+	}
+	return int(body[2])
 }

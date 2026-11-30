@@ -6,6 +6,8 @@ before:
   hooks:
     # the release must build from the committed go.sum, so nothing here may rewrite it
     - sh -c "go mod verify && go vet ./... && go test ./..."
+    # shipped in the archives (CLI_SPEC 3.13)
+    - sh -c "rm -rf completions && mkdir completions && for s in bash zsh fish; do go run ./cmd/mdsig completion $s > completions/mdsig.$s; done"
 
 builds:
   - id: mdsig
@@ -35,6 +37,7 @@ archives:
       - CLI_SPEC.md
       - SPEC.ja.md
       - CLI_SPEC.ja.md
+      - completions/*
 
 checksum:
   name_template: checksums.txt

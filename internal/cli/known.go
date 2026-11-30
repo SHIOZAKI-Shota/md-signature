@@ -69,7 +69,7 @@ func runKnownRemove(signer string) error {
 		return exitf(exitUsage, "%s", i18n.T("known.not_found", safeText(signer)))
 	}
 	if err := updateKnownSigners(path, func(m map[string]string) { delete(m, signer) }); err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	fmt.Fprintln(stderr, i18n.T("known.removed", safeText(signer)))
 	return nil

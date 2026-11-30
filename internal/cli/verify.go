@@ -40,7 +40,16 @@ func newVerifyCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "verify <file>...",
 		Short: "Verify every signature in each file's chain",
-		Args:  cobra.MinimumNArgs(1),
+		Long: `Verifies every signature in each file's chain: the hash of the text before each
+block, the signature with the signer's published key, and the extensions
+(expires, resources, revocation, require, tsa).
+
+Exit codes: 0 all valid, 1 verification failed, 2 usage error,
+3 network error or not fully checked, 4 file error, 5 co-signatures still pending.`,
+		Example: `  mdsig verify contract.md
+  mdsig verify *.md --json
+  mdsig verify contract.md --offline`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runVerify(o, args)
 		},
@@ -237,7 +246,7 @@ func runVerify(o *verifyOptions, files []string) error {
 			code = exitIO
 			jf.Error = strPtr(err.Error())
 			if !o.quiet && !o.json {
-				fmt.Fprintf(stdout, "%s\n  %s %s\n", safeText(file), mark("x"), safeText(err.Error()))
+				fmt.Fprintf(stdout, "%s\n  %s %s\n", safeText(file), mark("x"), ioMessage(err))
 			}
 		case !utf8.Valid(data):
 			code = exitFail
@@ -261,7 +270,7 @@ func runVerify(o *verifyOptions, files []string) error {
 	}
 	if o.json && !o.quiet {
 		if err := writeJSON(map[string]any{"files": out}); err != nil {
-			return exitf(exitIO, "%v", err)
+			return ioErr(err)
 		}
 	}
 	if exit != exitOK {

@@ -19,7 +19,9 @@ func newInspectCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "inspect <file>",
 		Short: "Print the signature chain and all fields (no network)",
-		Args:  cobra.ExactArgs(1),
+		Example: `  mdsig inspect contract.md
+  mdsig inspect contract.md --json`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runInspect(o, args[0])
 		},
@@ -62,7 +64,7 @@ func blockHash(doc *mdsig.ParsedDocument, b *mdsig.ParsedBlock) (computed string
 func runInspect(o *inspectOptions, file string) error {
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	if !utf8.Valid(data) {
 		return exitf(exitFail, "%s", i18n.T("file.not_utf8", file))
@@ -92,7 +94,7 @@ func runInspect(o *inspectOptions, file string) error {
 	}
 	if o.json {
 		if err := writeJSON(res); err != nil {
-			return exitf(exitIO, "%v", err)
+			return ioErr(err)
 		}
 		return nil
 	}

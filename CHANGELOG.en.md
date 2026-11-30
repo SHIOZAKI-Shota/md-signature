@@ -6,6 +6,12 @@ Releases of the `mdsig` CLI, the Go library `mdsig.dev/mdsig`, and `@mdsig/core`
 
 ## Unreleased (format 0.1)
 
+### Added
+
+- `mdsig completion bash|zsh|fish|powershell` prints a Tab completion script for the shell. Besides commands and flags, it completes values such as `--method`, Markdown files, and the stored signers of `known remove`. The release archives include the scripts for bash, zsh, and fish.
+- `--help` and `help` are available in Japanese. The descriptions of commands and flags, default values, usage error messages, and messages such as a missing file are printed in the UI language, and the main commands have examples.
+- `mdsig sign -m pgp` with an RSA key prints a hint that an Ed25519 key gives a shorter signature. SPEC 6.2 gained a note on key types and the length of `sig` (informative; the verification rules do not change).
+
 ### Changed
 
 - The website moved to a separate repository. The pages to read (top, documentation, getting started) stay at https://mdsig.dev/; the playground, the editor, the key directory, and the signing page are served from https://keys.mdsig.dev/. Old URLs such as `mdsig.dev/playground/` redirect to the new ones. The passkey RP ID becomes `keys.mdsig.dev`, so passkeys made on the old playground (`mdsig.dev`) do not work on the new pages. Existing signatures stay verifiable.

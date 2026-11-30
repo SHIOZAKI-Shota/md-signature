@@ -27,7 +27,9 @@ func newRequireCmd() *cobra.Command {
 	explain := &cobra.Command{
 		Use:   "explain <value>",
 		Short: "Check a require value and explain it in prose (- reads it from stdin)",
-		Args:  cobra.ExactArgs(1),
+		Example: `  mdsig require explain "git-hosting:github.com/alice role=approver"
+  printf 'step\n  dns:example.com\nstep any=2\n  directory:*@example.com\n' | mdsig require explain -`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runRequireExplain(args[0], asJSON)
 		},
@@ -57,7 +59,7 @@ func runRequireExplain(value string, asJSON bool) error {
 	if value == "-" {
 		b, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
 		if err != nil {
-			return exitf(exitIO, "%v", err)
+			return ioErr(err)
 		}
 		value = strings.TrimRight(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
 	}
@@ -88,7 +90,7 @@ func runRequireExplain(value string, asJSON bool) error {
 		}
 		warnings = append(append(append([]string{}, en.Unsupported...), en.Warnings...), en.Hints...)
 		if err := writeJSON(map[string]any{"order": p.Spec.Order, "steps": steps, "warnings": warnings}); err != nil {
-			return exitf(exitIO, "%v", err)
+			return ioErr(err)
 		}
 		return nil
 	}
@@ -110,7 +112,9 @@ func newMemberRecordCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "member-record <method:signer> <domain>",
 		Short: "Print the TXT record that lists a signer on a DNS roster",
-		Args:  cobra.ExactArgs(2),
+		Example: `  mdsig member-record directory:alice@example.com example.com
+  mdsig member-record directory:alice@example.com example.com --check`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runMemberRecord(args[0], args[1], check, nil)
 		},
@@ -131,7 +135,7 @@ func runMemberRecord(id, domain string, check bool, ro *mdsig.ResolveOptions) er
 	id = method + ":" + signer
 	name, err := mdsig.MemberRecordName(id, domain)
 	if err != nil {
-		return exitf(exitUsage, "%v", err)
+		return exitf(exitUsage, "%s", localize(err.Error()))
 	}
 	if e := mdsig.ValidateValue(mdsig.MemberRecordValue(id)); e != "" {
 		return exitf(exitUsage, "%s: %s", i18n.T("member.bad_id", id), localize(e))

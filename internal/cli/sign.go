@@ -43,12 +43,24 @@ func newSignCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "sign <file>",
 		Short: "Sign a Markdown file (co-signs if it already has signatures)",
-		Args:  cobra.RangeArgs(1, 2),
+		Long: `Appends a signature block to the end of a Markdown file. If the file already has
+signatures, the new one signs everything before it, earlier signatures included.
+The key is the SSH key in ssh-agent or ~/.ssh/id_ed25519 unless -k is given;
+with -m pgp it comes from gpg or --pgp-key.`,
+		Example: `  mdsig sign contract.md -s github.com/alice -r author
+  mdsig sign contract.md -m dns -s example.com --selector 2026
+  mdsig sign contract.md -m directory -s alice@example.com --tsa
+  mdsig sign contract.md -m pgp -u alice@example.com
+  mdsig sign contract.md -s github.com/bob --require "git-hosting:github.com/carol role=approver"`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 2 {
+				return exitf(exitUsage, "%s", i18n.T("sign.one_file"))
+			}
 			// pflag treats the URL in "--tsa URL" as a positional arg because the value is optional
 			if len(args) == 2 {
 				if !cmd.Flags().Changed("tsa") || o.tsa != mdsig.DefaultTSAURL {
-					return exitf(exitUsage, "sign takes exactly one file")
+					return exitf(exitUsage, "%s", i18n.T("sign.one_file"))
 				}
 				switch {
 				case urlArg.MatchString(args[0]) && !urlArg.MatchString(args[1]):
@@ -56,7 +68,7 @@ func newSignCmd() *cobra.Command {
 				case urlArg.MatchString(args[1]):
 					o.tsa, args = args[1], args[:1]
 				default:
-					return exitf(exitUsage, "sign takes exactly one file")
+					return exitf(exitUsage, "%s", i18n.T("sign.one_file"))
 				}
 			}
 			return runSign(o, args[0])
@@ -134,7 +146,7 @@ func runSign(o *signOptions, file string) error {
 
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	if !utf8.Valid(data) {
 		return exitf(exitFail, "%s", i18n.T("file.not_utf8", file))
@@ -202,13 +214,16 @@ func runSign(o *signOptions, file string) error {
 
 	if o.toStdout {
 		if _, err := fmt.Fprint(stdout, res.Text); err != nil {
-			return exitf(exitIO, "%v", err)
+			return ioErr(err)
 		}
 	} else if err := writeAtomic(file, []byte(res.Text)); err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	if o.method == "directory" {
 		warnIfUnpublished(ctx, res.Fields, signer.PublicKey())
+	}
+	if isPgp && pgpSigAlgo(res.Fields["sig"]) == pgpAlgoRSA {
+		fmt.Fprintln(stderr, i18n.T("sign.pgp_rsa_hint"))
 	}
 	if o.interactive {
 		fmt.Fprintln(stderr, i18n.T("launcher.signed", file))
@@ -435,9 +450,9 @@ func loadKeyFile(path string) (mdsig.Signer, error) {
 	s, err := sshkeys.LoadPrivateKeyFile(path, passphraseSource(path))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-			return nil, exitf(exitIO, "%v", err)
+			return nil, ioErr(err)
 		}
-		return nil, exitf(exitIO, "%s: %v", path, err)
+		return nil, exitf(exitIO, "%s: %s", path, localize(err.Error()))
 	}
 	return s, nil
 }
@@ -451,7 +466,7 @@ func discoverSigner(ctx context.Context, o *signOptions) (mdsig.Signer, error) {
 	}
 	p, err := sshkeys.DefaultKeyPath()
 	if err != nil {
-		return nil, exitf(exitIO, "%v", err)
+		return nil, ioErr(err)
 	}
 	if _, err := os.Stat(p); err != nil {
 		return nil, exitf(exitIO, "%s", i18n.T("sign.no_key", p))

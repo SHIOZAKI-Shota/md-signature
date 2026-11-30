@@ -68,6 +68,9 @@ mdsig verify contract.md
 mdsig verify --json contract.md
 mdsig render contract.md -o contract.html
 
+# Enable Tab completion (bash, fish, and PowerShell too; see mdsig completion zsh --help)
+source <(mdsig completion zsh)
+
 # Ask for an approval, bind the screenshots, and let the signature expire in 30 days
 mdsig sign quote.md -m git-hosting -s github.com/alice -r author \
   --require "dns:example.com role=approver" --auto-resources --expires 30d

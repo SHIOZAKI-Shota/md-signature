@@ -24,8 +24,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHOULD", "SHOULD NOT", and "MAY" 
 | Flag | Description |
 | --- | --- |
 | `--lang <code>` | UI language: `en` or `ja`. See Section 7. |
-| `-h, --help` | Help. |
-| `--version` | Print version. Shows the CLI version together with the version of the format used for signing (for example `mdsig version 0.1.2 (format 0.1)`). The CLI verifies only the format `0.1` defined by SPEC and signs with `0.1`. Documents in `0.0.x` are `unsupported-version`, and the CLI suggests verifying them with v0.0.5. |
+| `-h, --help` | Help, in the UI language (Section 7). |
+| `-v, --version` | Print version. Shows the CLI version together with the version of the format used for signing (for example `mdsig version 0.1.2 (format 0.1)`). The CLI verifies only the format `0.1` defined by SPEC and signs with `0.1`. Documents in `0.0.x` are `unsupported-version`, and the CLI suggests verifying them with v0.0.5. |
 
 ## 3. Commands
 
@@ -86,6 +86,7 @@ Passphrase-protected key files MUST be supported: prompt for the passphrase on t
 - Without `--signer`, the email address of a valid user ID of the key is used. If there are several email addresses, the interactive launcher asks the user to choose; otherwise the CLI fails with exit code 2.
 - If `gpg` is not found and `--pgp-key` is not given, the exit code is 2.
 - Byte buffers that held the private key or passphrase are wiped after signing.
+- If the public-key algorithm of the signature packet is RSA, the CLI prints a hint to stderr after the success line, saying that an Ed25519 key gives a shorter signature (SPEC 6.2). The exit code does not change.
 
 ### 3.2 `mdsig verify <file>...`
 
@@ -393,6 +394,19 @@ $ mdsig member-record directory:alice@example.com example.com
 - For methods other than `tofu`, ASCII uppercase letters in the `signer` of `<id>` are converted to lowercase first. An `<id>` that is not in the canonical form of SPEC 3.4, a pattern, and a `<domain>` that is not an `ldh-domain` give exit code 2.
 - This command does not use the network. With `--check`, it queries the record with the system resolver and prints the classification of SPEC 5.8.8 (member, not a member, undetermined). The exit code is 3 when undetermined and 1 when not a member.
 
+### 3.13 `mdsig completion <shell>`
+
+Prints a Tab completion script for the shell to stdout. `<shell>` is one of `bash`, `zsh`, `fish`, and `powershell`. `mdsig completion <shell> --help` shows how to install it.
+
+```
+$ source <(mdsig completion zsh)
+```
+
+- It completes command names, flag names, and these values: the methods of `--method`, the languages of `--lang`, the hashes of `--hash`, the known roles of `--role`, the file arguments of `sign`, `verify`, and others (files with the extension `.md` or `.markdown`), the stored signers of `known remove`, and the trusted key directories of `directory trust remove`.
+- Flags that take a key or certificate file complete file names. Flags that take other values do not complete file names.
+- With `--no-descriptions`, candidates are printed without descriptions.
+- The release archives include the completion scripts for bash, zsh, and fish in `completions/`.
+
 ## 4. Exit codes
 
 | Code | Meaning |
@@ -585,6 +599,8 @@ The UI language is chosen in this order:
 4. English.
 
 Supported in this release: `en`, `ja`. JSON output and output when stdout is not a TTY MUST be English.
+
+Help (`--help` and `help`), the descriptions of commands and flags, and the messages for usage errors (exit code 2) are also printed in the UI language. Help is printed before the arguments are parsed, so `--lang` is read directly from the command line. Completion candidate descriptions (Section 3.13) are read by the shell, so stdout is not a TTY, but they are shown to the user and MAY be printed in the UI language.
 
 ## 8. Handing off to a signing page
 

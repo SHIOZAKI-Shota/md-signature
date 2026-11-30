@@ -27,8 +27,10 @@ func newTimestampCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "timestamp <file>",
 		Short: "Append a timestamp block over the whole file, earlier timestamps included (SPEC 4.6)",
-		Args:  cobra.ExactArgs(1),
-		RunE:  func(cmd *cobra.Command, args []string) error { return runTimestamp(o, args[0]) },
+		Example: `  mdsig timestamp contract.md
+  mdsig timestamp contract.md --hash sha512 --reason renewal`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error { return runTimestamp(o, args[0]) },
 	}
 	f := c.Flags()
 	f.StringVar(&o.tsa, "tsa", mdsig.DefaultTSAURL, "URL of the RFC 3161 time-stamping authority")
@@ -49,7 +51,7 @@ func runTimestamp(o *timestampOptions, file string) error {
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	if !utf8.Valid(data) {
 		return exitf(exitFail, "%s", i18n.T("file.not_utf8", safeText(file)))
@@ -72,10 +74,10 @@ func runTimestamp(o *timestampOptions, file string) error {
 	}
 	if o.toStdout {
 		if _, err := fmt.Fprint(stdout, res.Text); err != nil {
-			return exitf(exitIO, "%v", err)
+			return ioErr(err)
 		}
 	} else if err := writeAtomic(file, []byte(res.Text)); err != nil {
-		return exitf(exitIO, "%v", err)
+		return ioErr(err)
 	}
 	fmt.Fprintln(stderr, i18n.T("timestamp.done", file, res.Previous+1, o.tsa))
 	return nil
