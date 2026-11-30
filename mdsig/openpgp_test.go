@@ -447,3 +447,18 @@ func TestPgpDamagedSecretKeyIsRefused(t *testing.T) {
 		t.Fatalf("secret scalar that does not match the public key: %v", err)
 	}
 }
+
+func TestPGPSignatureAlgorithm(t *testing.T) {
+	for file, want := range map[string]string{"valid-pgp-gpg.md": "rsa", "pgp-revoked-malleated.md": "eddsa-legacy", "pgp-v6-no-direct-key.md": "ed25519"} {
+		sig, err := fromBase64(strings.TrimPrefix(ParseDocument(readExample(t, file)).Chain[0].Fields["sig"], "base64:"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := pgpSignatureAlgorithm(sig); got != want {
+			t.Errorf("%s: %q, want %q", file, got, want)
+		}
+	}
+	if got := pgpSignatureAlgorithm([]byte{1, 2, 3}); got != "" {
+		t.Errorf("garbage: %q", got)
+	}
+}

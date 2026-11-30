@@ -1,7 +1,6 @@
 package mdsig
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -103,8 +102,6 @@ type VerifyOptions struct {
 	pendingTofu     map[string]string
 }
 
-var supportedAlgs = map[string]bool{"ed25519": true, "webauthn-es256": true, "openpgp": true}
-
 var webAuthnKeys = []string{"rp_id", "webauthn_authenticator_data", "webauthn_client_data"}
 
 var revocationURLRe = regexp.MustCompile(`^https://\S+$`)
@@ -115,11 +112,6 @@ func IsValidRevocationURL(u string) bool {
 
 // SPEC 4.6: a tsa block carries no signer key, so only these fields mean something in it
 var tsaBlockKeys = map[string]bool{"v": true, "method": true, "signer": true, "ts": true, "alg": true, "hash": true, "sig": true, "reason": true}
-
-// SPEC 4.5: methods whose block may carry a snapshot of the public key
-var keySnapshotMethods = map[string]bool{"dns": true, "git-hosting": true, "directory": true}
-
-var knownMethods = map[string]bool{"dns": true, "git-hosting": true, "tofu": true, "pgp": true, "directory": true, "tsa": true}
 
 func validateSemantics(f map[string]string) string {
 	// SPEC 4.6: method tsa and alg rfc3161 only go together
@@ -155,7 +147,7 @@ func validateSemantics(f map[string]string) string {
 		return `selector must be lower-case LDH labels and must not start with "_"`
 	}
 	if role, ok := f["role"]; ok && !isRole(role) {
-		return "role must be one word: [a-z0-9][a-z0-9._-]*"
+		return roleRule
 	}
 	if dn, ok := f["display_name"]; ok {
 		if e := checkDisplayNameLength(dn); e != "" {
@@ -391,12 +383,6 @@ func checkRevocation(ctx context.Context, f map[string]string, opts *VerifyOptio
 
 // --- rosters (SPEC 5.8 member_of)
 
-// SPEC 5.8.10: 8 https roster URLs and 256 lookups (URL fetches and DNS queries together)
-const (
-	maxRosters       = 8
-	maxRosterQueries = 256
-)
-
 func lookupMemberships(ctx context.Context, queries []membershipQuery, opts *VerifyOptions, warnings *[]string) map[membershipQuery]string {
 	out := map[membershipQuery]string{}
 	var rosters []string
@@ -466,328 +452,6 @@ func lookupMemberships(ctx context.Context, queries []membershipQuery, opts *Ver
 		}
 	}
 	return out
-}
-
-func verifyBlock(ctx context.Context, text string, block *ParsedBlock, opts *VerifyOptions) *BlockResult {
-	if opts == nil {
-		opts = &VerifyOptions{}
-	}
-	f := block.Fields
-	r := &BlockResult{Index: block.Index, Line: block.Line, Status: StatusValid, Fields: f, Warnings: []string{}}
-	fail := func(status, code, msg string) *BlockResult {
-		if status == StatusMalformed || status == StatusUnsupported {
-			r.Warnings = append(r.Warnings, legacyHints(block)...)
-		}
-		r.Status, r.Code, r.Message = status, code, msg
-		return r
-	}
-
-	// SPEC 5.4 step 1: an unknown version comes first, so fields added by later formats read as "unsupported", not "malformed"
-	if v, ok := f["v"]; ok && !slices.Contains(block.Errors, `duplicate key "v"`) && !supportedVersions[v] {
-		return fail(StatusUnsupported, "unsupported-version", fmt.Sprintf("unsupported version %q", v))
-	}
-	if len(block.UnknownKeys) > 0 {
-		return fail(StatusMalformed, "unknown-field", strings.Join(block.Errors, "; "))
-	}
-	if len(block.Errors) > 0 {
-		return fail(StatusMalformed, "malformed", strings.Join(block.Errors, "; "))
-	}
-	if !tsRe.MatchString(f["ts"]) {
-		r.Warnings = append(r.Warnings, fmt.Sprintf("ts %q is not in YYYY-MM-DDTHH:MM:SSZ form", f["ts"]))
-	}
-	if sem := validateSemantics(f); sem != "" {
-		return fail(StatusMalformed, "malformed", sem)
-	}
-	// SPEC 5.7: a resource hash prefix this version does not define
-	if v, ok := f["resources"]; ok {
-		if _, _, uh := parseResources(v); uh != "" {
-			return fail(StatusUnsupported, "unsupported-hash", fmt.Sprintf("unsupported resource hash %q", uh))
-		}
-	}
-
-	h := f["hash"]
-	hi := strings.IndexByte(h, ':')
-	if hi < 0 || !IsSupportedHash(h[:hi]) {
-		return fail(StatusUnsupported, "unsupported-hash", fmt.Sprintf("unsupported hash %q", h))
-	}
-	computed, partial, se := ComputeBlockHash(text, block, h[:hi])
-	if se != nil {
-		if se.Code == "malformed" {
-			return fail(StatusMalformed, se.Code, se.Msg)
-		}
-		return fail(StatusInvalid, se.Code, se.Msg)
-	}
-	r.Partial = partial
-	r.ComputedHash = computed
-	ok := r.ComputedHash == strings.ToLower(h) && h == strings.ToLower(h)
-	r.HashOk = &ok
-	if !ok {
-		if partial != nil {
-			return fail(StatusInvalid, "hash-mismatch", "a signed section was modified after this signature")
-		}
-		return fail(StatusInvalid, "hash-mismatch", "document content was modified after this signature")
-	}
-
-	// SPEC 4.6: a tsa block is checked against its token; there is no key to resolve
-	if f["method"] == "tsa" {
-		return verifyTsaBlock(ctx, r, f, h[:hi], opts, fail)
-	}
-
-	alg := f["alg"]
-	if !supportedAlgs[alg] {
-		return fail(StatusUnsupported, "unsupported-alg", fmt.Sprintf("unsupported alg %q", alg))
-	}
-	sigText := UnfoldBinary(f["sig"])
-	if !strings.HasPrefix(sigText, "base64:") {
-		return fail(StatusMalformed, "malformed", `sig must start with "base64:"`)
-	}
-	sig, err := fromBase64(sigText[7:])
-	if err != nil {
-		return fail(StatusMalformed, "malformed", "sig is not valid base64")
-	}
-
-	if alg == "openpgp" {
-		if pre := CheckPGPSignaturePacket(sig, f["fpr"]); !pre.OK {
-			return fail(pre.Status, pre.Code, pre.Message)
-		}
-	}
-
-	payload := SignedPayload(f)
-	var wa *webAuthnCheck
-	if alg == "webauthn-es256" {
-		c := checkWebAuthnData(f, payload)
-		if c.info != nil {
-			r.WebAuthn = c.info
-		}
-		if !c.ok {
-			if c.code == "malformed" {
-				return fail(StatusMalformed, c.code, c.msg)
-			}
-			return fail(StatusInvalid, c.code, c.msg)
-		}
-		wa = &c
-		if c.info.RPID == "localhost" {
-			r.Warnings = append(r.Warnings, "webauthn: rp_id is localhost (development signature)")
-		}
-	}
-	// ed25519 and webauthn-es256
-	findKey := func(cands []CandidateKey) (*CandidateKey, error) {
-		for i := range cands {
-			if wa != nil {
-				good, err := verifyWebAuthnSignature(cands[i].Key, sig, wa.authData, wa.clientData)
-				if err != nil {
-					return nil, err
-				}
-				if good {
-					return &cands[i], nil
-				}
-			} else if ed25519Verify(cands[i].Key, sig, payload) {
-				return &cands[i], nil
-			}
-		}
-		return nil, nil
-	}
-
-	// SPEC 4.5: a key snapshot is checked first, so a bad signature is invalid even when the published key cannot be reached
-	var snapshot *CandidateKey
-	if _, ok := f["pubkey"]; ok && keySnapshotMethods[f["method"]] {
-		s, msg := keySnapshot(f, alg)
-		if msg != "" {
-			return fail(StatusMalformed, "malformed", msg)
-		}
-		m, err := findKey([]CandidateKey{*s})
-		if err != nil {
-			return fail(StatusMalformed, "malformed", err.Error())
-		}
-		if m == nil {
-			return fail(StatusInvalid, "bad-signature", "signature does not verify with the embedded key")
-		}
-		snapshot = s
-	}
-
-	resolver := opts.Resolvers[f["method"]]
-	if resolver == nil {
-		resolver = DefaultResolvers()[f["method"]]
-	}
-	if resolver == nil {
-		return fail(StatusUnsupported, "unsupported-method", fmt.Sprintf("unknown method %q", f["method"]))
-	}
-	var keys []CandidateKey
-	notPublished := ""
-	res, err := resolver.Resolve(ctx, f, &opts.ResolveOptions)
-	if err != nil {
-		var re *ResolutionError
-		switch {
-		case !errors.As(err, &re):
-			return fail(StatusUnresolved, "network", err.Error())
-		case re.Kind == KindUnsupported:
-			return fail(StatusUnsupported, "unsupported-method", re.Msg)
-		case re.Kind == KindMalformed:
-			return fail(StatusMalformed, "malformed", re.Msg)
-		case re.Kind == KindNotFound && snapshot != nil:
-			notPublished = re.Msg
-		default:
-			return fail(StatusUnresolved, re.Kind, re.Msg)
-		}
-	} else {
-		for _, k := range res.Keys {
-			if k.Alg == keyTypeFor(alg) {
-				keys = append(keys, k)
-			}
-		}
-		r.Warnings = append(r.Warnings, res.Warnings...)
-	}
-	if snapshot != nil {
-		i := slices.IndexFunc(keys, func(k CandidateKey) bool { return bytes.Equal(k.Key, snapshot.Key) })
-		if i >= 0 {
-			keys = keys[i : i+1]
-		} else {
-			if notPublished == "" {
-				notPublished = f["signer"] + " does not publish the embedded key now"
-			}
-			keys = []CandidateKey{*snapshot}
-		}
-	}
-
-	var matched *CandidateKey
-	if alg == "openpgp" {
-		now := opts.Now
-		if now.IsZero() {
-			now = time.Now()
-		}
-		certs := make([]pgpCertSource, len(keys))
-		for i, k := range keys {
-			certs[i] = pgpCertSource{bytes: k.Key, source: strings.SplitN(k.Source, " ", 2)[0]}
-		}
-		chk := verifyPgpSignature(sig, f, payload, certs, now.Unix())
-		r.PGP = chk.info
-		if chk.status != StatusValid {
-			return fail(chk.status, chk.code, chk.message)
-		}
-		r.Warnings = append(r.Warnings, chk.warnings...)
-		for i := range keys {
-			if strings.HasPrefix(keys[i].Source, chk.info.KeySource) {
-				matched = &keys[i]
-				break
-			}
-		}
-		if matched == nil && len(keys) > 0 {
-			matched = &keys[0]
-		}
-	} else {
-		m, err := findKey(keys)
-		if err != nil {
-			return fail(StatusMalformed, "malformed", err.Error())
-		}
-		matched = m
-	}
-	if matched == nil {
-		if snapshot != nil {
-			return fail(StatusInvalid, "bad-signature", "signature does not verify with the embedded key")
-		}
-		return fail(StatusInvalid, "bad-signature", "signature does not verify with the signer's key(s)")
-	}
-	r.KeySource = matched.Source
-
-	// SPEC 4.4: a stored tofu binding must match, and is only written once the whole block verified
-	tofuStatus := ""
-	if pk, ok := f["pubkey"]; ok && f["method"] == "tofu" && opts.TofuStore != nil {
-		// SPEC 4.4: an unconfirmed key from an earlier block of this document counts as recorded for the blocks after it
-		prev, unconfirmed := opts.pendingTofu[f["signer"]]
-		known := unconfirmed
-		if !unconfirmed {
-			prev, known = opts.TofuStore.Get(f["signer"])
-		}
-		if known && prev != pk && !opts.AcceptNewTofuKey {
-			from := "the stored one"
-			if unconfirmed {
-				from = "the one in an earlier signature"
-			}
-			return fail(StatusInvalid, "key-changed", fmt.Sprintf("tofu: the key for signer %q differs from %s (%s)", f["signer"], from, prev))
-		}
-		switch {
-		case !known || (unconfirmed && prev == pk):
-			tofuStatus = TofuNew
-		case prev == pk:
-			tofuStatus = TofuKnown
-		default:
-			tofuStatus = TofuReplaced
-		}
-	}
-
-	if exp := f["expires"]; exp != "" {
-		now := opts.Now
-		if now.IsZero() {
-			now = time.Now()
-		}
-		if t, err := time.Parse(tsLayout, exp); err == nil && now.UnixMilli() > t.UnixMilli() {
-			return fail(StatusInvalid, "expired", "signature expired at "+exp)
-		}
-	}
-
-	if v := f["resources"]; v != "" {
-		entries, _, _ := parseResources(v)
-		r.Resources = checkResources(ctx, entries, &opts.ResourceCheckOptions)
-		firstWith := func(status string) *ResourceResult {
-			for i := range r.Resources {
-				if r.Resources[i].Status == status {
-					return &r.Resources[i]
-				}
-			}
-			return nil
-		}
-		if bad := firstWith(ResourceMismatch); bad != nil {
-			return fail(StatusInvalid, "resource-mismatch", fmt.Sprintf("resource %s does not match its hash", bad.Ref))
-		}
-		if missing := firstWith(ResourceMissing); missing != nil {
-			return fail(StatusInvalid, "resource-missing", fmt.Sprintf("resource %s is missing", missing.Ref))
-		}
-		if un := firstWith(ResourceUnreachable); un != nil {
-			return fail(StatusUnresolved, "network", fmt.Sprintf("resource %s could not be fetched: %s", un.Ref, un.Detail))
-		}
-		var unchecked []string
-		for _, x := range r.Resources {
-			if x.Status == ResourceNotChecked {
-				unchecked = append(unchecked, x.Ref)
-			}
-		}
-		if len(unchecked) > 0 {
-			r.Warnings = append(r.Warnings, fmt.Sprintf("%d resource(s) not checked: %s", len(unchecked), strings.Join(unchecked, ", ")))
-		}
-	}
-
-	if f["revocation_url"] != "" {
-		r.Revocation = checkRevocation(ctx, f, opts)
-		if r.Revocation.Status == RevocationRevoked {
-			return fail(StatusInvalid, "revoked", fmt.Sprintf("signature was revoked by its signer (%s)", f["revocation_url"]))
-		}
-		// SPEC 5.9 step 4: blocking the fetch must not hide a revocation
-		if r.Revocation.Failure != "" {
-			return fail(StatusUnresolved, r.Revocation.Failure, "revocation list could not be checked: "+r.Revocation.Detail)
-		}
-		if r.Revocation.Status == RevocationNotChecked {
-			r.Warnings = append(r.Warnings, "revocation not checked: "+r.Revocation.Detail)
-		}
-	}
-
-	if r.Partial != nil {
-		r.Warnings = append(r.Warnings, "partial signature: covers only section(s) "+strings.Join(r.Partial, ", "))
-	}
-	// SPEC 4.5: the signature holds with the embedded key, but nobody vouches for that key now; VerifyDocument adds T(k)
-	if notPublished != "" {
-		return fail(StatusUnresolved, "key-not-published", fmt.Sprintf("the signature verifies with the embedded key, which %s does not publish now (%s)", f["signer"], notPublished))
-	}
-	if tofuStatus != "" {
-		r.Tofu = &TofuInfo{Status: tofuStatus, Fingerprint: KeyFingerprint(f["pubkey"])}
-		if tofuStatus == TofuNew && opts.ConfirmNewTofuKeys {
-			opts.pendingTofu[f["signer"]] = f["pubkey"]
-		} else if tofuStatus != TofuKnown {
-			if err := opts.TofuStore.Set(f["signer"], f["pubkey"]); err != nil {
-				r.Warnings = append(r.Warnings, "tofu: could not record key: "+err.Error())
-			}
-		}
-	}
-	return r
 }
 
 func keySnapshot(f map[string]string, alg string) (*CandidateKey, string) {
@@ -907,9 +571,6 @@ func blockTimes(sigs []*BlockResult) {
 		k.Time = best
 	}
 }
-
-// SPEC 5.2: every block hashes the document from the start, so the chain length is bounded
-const MaxChainBlocks = 256
 
 func VerifyDocument(ctx context.Context, text string, opts *VerifyOptions) *VerifyResult {
 	if opts == nil {

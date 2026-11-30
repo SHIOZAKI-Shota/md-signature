@@ -46,6 +46,7 @@
     "examples": "node scripts/gen-examples.ts",
     "build:tsa-roots": "node scripts/gen-tsa-roots.ts",
     "build:messages": "node scripts/gen-messages.ts",
+    "build:registry": "node scripts/gen-registry.ts",
     "prepublishOnly": "npm run typecheck && npm test && npm run check:web-standard && npm run build",
     "prepack": "node scripts/copy-examples.ts"
   },

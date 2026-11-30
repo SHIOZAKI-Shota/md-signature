@@ -106,17 +106,7 @@ func DefaultResolvers() map[string]Resolver {
 
 func algOf(f map[string]string) string { return f["alg"] }
 
-func keyTypeFor(alg string) string {
-	switch alg {
-	case "ed25519":
-		return "ed25519"
-	case "webauthn-es256":
-		return "es256"
-	case "openpgp":
-		return "openpgp"
-	}
-	return ""
-}
+func keyTypeFor(alg string) string { return algorithmKeyTypes[alg] }
 
 func keyTypeOf(f map[string]string) string {
 	if k := keyTypeFor(algOf(f)); k != "" {

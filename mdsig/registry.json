@@ -1,0 +1,27 @@
+{
+  "methods": [
+    { "name": "git-hosting", "signerKey": true, "keySnapshot": true, "userVerified": false, "handoff": false },
+    { "name": "dns", "signerKey": true, "keySnapshot": true, "userVerified": true, "handoff": true },
+    { "name": "tofu", "signerKey": true, "keySnapshot": false, "userVerified": true, "handoff": true },
+    { "name": "pgp", "signerKey": true, "keySnapshot": false, "userVerified": false, "handoff": false },
+    { "name": "directory", "signerKey": true, "keySnapshot": true, "userVerified": true, "handoff": true },
+    { "name": "tsa", "signerKey": false, "keySnapshot": false, "userVerified": false, "handoff": false }
+  ],
+  "algorithms": [
+    { "name": "ed25519", "keyType": "ed25519" },
+    { "name": "webauthn-es256", "keyType": "es256" },
+    { "name": "openpgp", "keyType": "openpgp" }
+  ],
+  "hashes": ["sha256", "sha512"],
+  "limits": [
+    { "spec": "5.2", "note": "every block hashes the document from the start, so the chain length is bounded", "go": "MaxChainBlocks", "ts": "MAX_CHAIN_BLOCKS", "export": true, "value": 256 },
+    { "spec": "5.8.10", "note": "minimum limits every verifier supports", "go": "maxRequireLines", "ts": "MAX_REQUIRE_LINES", "export": true, "value": 64 },
+    { "spec": "5.8.10", "note": "minimum limits every verifier supports", "go": "maxRequireSteps", "ts": "MAX_REQUIRE_STEPS", "export": true, "value": 16 },
+    { "spec": "5.8.10", "note": "https roster URLs per document", "go": "maxRosters", "ts": "MAX_ROSTERS", "export": true, "value": 8 },
+    { "spec": "5.8.10", "note": "lookups per document, URL fetches and DNS queries together", "go": "maxRosterQueries", "ts": "MAX_ROSTER_QUERIES", "export": true, "value": 256 },
+    { "spec": "5.10", "note": "signed lists (revocation lists, rosters)", "go": "maxSignedListBytes", "ts": "MAX_SIGNED_LIST_BYTES", "export": true, "value": 10485760 },
+    { "spec": "5.7", "note": "the recommended response size limit", "go": "MaxResourceBytes", "ts": "MAX_RESOURCE_BYTES", "export": true, "value": 52428800 },
+    { "spec": "4.6", "note": "the value is unsigned, so the decompressed size is capped", "go": "MaxDecodedBytes", "ts": "MAX_DECODED_BYTES", "export": true, "value": 1048576 },
+    { "spec": "4.6", "note": "a real TimeStampResp nests about 10 levels", "go": "maxDerDepth", "ts": "MAX_DER_DEPTH", "export": false, "value": 32 }
+  ]
+}

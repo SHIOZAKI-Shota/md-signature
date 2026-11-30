@@ -73,9 +73,6 @@ func gzipBytes(data []byte) []byte {
 	return buf.Bytes()
 }
 
-// SPEC 4.6: the value is unsigned, so the decompressed size is capped
-const MaxDecodedBytes = 1024 * 1024
-
 func gunzipBytes(data []byte, maxBytes int64) ([]byte, error) {
 	r, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {

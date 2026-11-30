@@ -1,13 +1,13 @@
 import { PAYLOAD_DOMAIN, signedPayload } from "./canonical.ts";
 import { bytesEqual, toBase64 } from "./encoding.ts";
 import { sameKeyValue } from "./identity.ts";
+import { HANDOFF_METHODS } from "./methods.ts";
 import { prepareSignature, type SignOptions, type SignResult } from "./sign.ts";
 import { fromBase64Url, toBase64Url, type WebAuthnAssertion } from "./webauthn.ts";
 
 // --- CLI_SPEC 8: passkey signatures through a signing page
 
 export const HANDOFF_VERSION = "1";
-export const HANDOFF_METHODS: ReadonlySet<string> = new Set(["tofu", "dns", "directory"]);
 
 export type HandoffOp = "key" | "sign";
 export type HandoffErrorCode = "cancelled" | "invalid-request" | "unsupported";

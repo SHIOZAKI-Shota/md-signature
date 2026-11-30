@@ -1,4 +1,5 @@
-import { MAX_DECODED_BYTES, bytesEqual, concat, decodePrefixedBinary, gzip, toBase64 } from "./encoding.ts";
+import { bytesEqual, concat, decodePrefixedBinary, gzip, toBase64 } from "./encoding.ts";
+import { MAX_DECODED_BYTES } from "./registry.ts";
 import { digest, sha256, type HashAlg } from "./crypto.ts";
 import { parseDer, type Der } from "./der.ts";
 import { verifyTsaSignedData, type TsaRootInput, type TsaVerifyOptions } from "./tsa-cms.ts";

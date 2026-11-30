@@ -1,6 +1,7 @@
 import { SUPPORTED_VERSIONS, TS_RE, isValidTimestamp, normalizedBytes, signedPayload, unfoldBinary } from "./canonical.ts";
 import { digest, ed25519Verify, isSupportedHash, keyFingerprint, sha256, sshFingerprint, type HashAlg } from "./crypto.ts";
 import { bytesEqual, decodePrefixedBinary, fromBase64, toHex, utf8 } from "./encoding.ts";
+import { KEY_SNAPSHOT_METHODS, KNOWN_METHODS } from "./methods.ts";
 import { parseDocument, type ParsedBlock } from "./parser.ts";
 import { DEFAULT_RESOLVERS, ResolutionError, decodePublicKey, keyTypeFor, type CandidateKey, type Resolver, type ResolveOptions } from "./resolvers.ts";
 import { checkTimestampOver, type TsaCheck, type TsaRootInput, type TsaVerifyOptions } from "./tsa.ts";
@@ -9,9 +10,10 @@ import { checkResources, parseResources, type ResourceCheckOptions, type Resourc
 import { evaluateAgreement, membershipQueries, parseRequire, parseRosterRef, type Agreement, type Membership } from "./agreement.ts";
 import { checkWebAuthnData, verifyWebAuthnSignature, type WebAuthnInfo } from "./webauthn.ts";
 import { FPR_RE, checkSignaturePacket, verifyPgpSignature, type PgpAttempt, type PgpInfo } from "./pgp-verify.ts";
-import { ROLE_RE, checkDisplayNameLength, checkSignerId, isRpId, isSelector, sameKeyValue } from "./identity.ts";
+import { ROLE_RE, ROLE_RULE, checkDisplayNameLength, checkSignerId, isRpId, isSelector, sameKeyValue } from "./identity.ts";
 import { fetchSignedList, lookupDnsMember, parseSignedList, type FetchedList, type SignedListType } from "./signed-list.ts";
 import { findSignatureMarker } from "./signature-table.ts";
+import { ALGORITHM_KEY_TYPES, MAX_CHAIN_BLOCKS, MAX_ROSTERS, MAX_ROSTER_QUERIES } from "./registry.ts";
 
 export type BlockStatus = "valid" | "invalid" | "malformed" | "unresolved" | "unsupported";
 
@@ -109,14 +111,12 @@ export interface VerifyOptions extends ResolveOptions, ResourceCheckOptions {
   signedListCache?: Map<string, Promise<LoadedList>>;
 }
 
-const SUPPORTED_ALGS = new Set(["ed25519", "webauthn-es256", "openpgp"]);
+const SUPPORTED_ALGS = new Set(Object.keys(ALGORITHM_KEY_TYPES));
 const WEBAUTHN_KEYS = ["rp_id", "webauthn_authenticator_data", "webauthn_client_data"];
 
 // SPEC 4.6: a tsa block carries no signer key, so only these fields mean something in it
 const TSA_BLOCK_KEYS = new Set(["v", "method", "signer", "ts", "alg", "hash", "sig", "reason"]);
 // SPEC 4.5: methods whose block may carry a snapshot of the public key
-const KEY_SNAPSHOT_METHODS = new Set(["dns", "git-hosting", "directory"]);
-const KNOWN_METHODS = new Set(["dns", "git-hosting", "tofu", "pgp", "directory", "tsa"]);
 
 function validateSemantics(f: Record<string, string>): string | null {
   // SPEC 4.6: method tsa and alg rfc3161 only go together
@@ -133,7 +133,7 @@ function validateSemantics(f: Record<string, string>): string | null {
     return null;
   }
   if (f.selector !== undefined && (f.method !== "dns" || !isSelector(f.selector))) return f.method !== "dns" ? "selector is only allowed with method dns" : "selector must be lower-case LDH labels and must not start with \"_\"";
-  if (f.role !== undefined && !ROLE_RE.test(f.role)) return "role must be one word: [a-z0-9][a-z0-9._-]*";
+  if (f.role !== undefined && !ROLE_RE.test(f.role)) return ROLE_RULE;
   if (f.display_name !== undefined) {
     const e = checkDisplayNameLength(f.display_name);
     if (e) return e;
@@ -233,8 +233,6 @@ async function checkRevocation(f: Record<string, string>, opts: VerifyOptions): 
 
 // --- rosters (SPEC 5.8 member_of)
 
-export const MAX_ROSTERS = 8;
-export const MAX_ROSTER_QUERIES = 256;
 
 async function lookupMemberships(queries: { roster: string; id: string }[], opts: VerifyOptions, warnings: string[]): Promise<Map<string, Membership>> {
   const out = new Map<string, Membership>();
@@ -270,34 +268,87 @@ async function lookupMemberships(queries: { roster: string; id: string }[], opts
 
 // --- blocks
 
+// SPEC 5.4; same steps as verifyBlock in verify_block.go
+interface BlockFailure {
+  status: BlockStatus;
+  code: BlockCode;
+  message: string;
+}
+
+const failure = (status: BlockStatus, code: BlockCode, message: string): BlockFailure => ({ status, code, message });
+
+interface BlockCheck {
+  readonly text: string;
+  readonly block: ParsedBlock;
+  readonly f: Record<string, string>;
+  readonly opts: VerifyOptions;
+  readonly r: BlockResult;
+  hashAlg: HashAlg;
+  alg: string;
+  sig: Uint8Array;
+  payload: Uint8Array;
+  webauthn?: { authData: Uint8Array; clientData: Uint8Array };
+  snapshot?: CandidateKey; // SPEC 4.5
+  keys: CandidateKey[];
+  notPublished?: string;
+  tofuStatus?: TofuStatus;
+}
+
+type BlockStep = (c: BlockCheck) => BlockFailure | undefined | Promise<BlockFailure | undefined>;
+
 export async function verifyBlock(text: string, block: ParsedBlock, opts: VerifyOptions = {}): Promise<BlockResult> {
   const f = block.fields;
-  const r: BlockResult = { index: block.index, line: block.line, status: "valid", fields: f, warnings: [] };
-  const fail = (status: BlockStatus, code: BlockCode, message: string) => {
-    if (status === "malformed" || status === "unsupported") r.warnings.push(...legacyHints(block));
-    return Object.assign(r, { status, code, message });
+  const c: BlockCheck = {
+    text, block, f, opts,
+    r: { index: block.index, line: block.line, status: "valid", fields: f, warnings: [] },
+    hashAlg: "sha256", alg: "", sig: new Uint8Array(), payload: new Uint8Array(), keys: [],
   };
+  const fail = (fl: BlockFailure): BlockResult => {
+    if (fl.status === "malformed" || fl.status === "unsupported") c.r.warnings.push(...legacyHints(block));
+    return Object.assign(c.r, fl);
+  };
+  const run = async (steps: BlockStep[]): Promise<BlockFailure | undefined> => {
+    for (const step of steps) {
+      const fl = await step(c);
+      if (fl) return fl;
+    }
+    return undefined;
+  };
+  const early = await run([checkFields, checkHash]);
+  if (early) return fail(early);
+  // SPEC 4.6: a tsa block is checked against its token; there is no key to resolve
+  if (f.method === "tsa") return verifyTsaBlock(c.r, f, c.hashAlg, opts, (status, code, message) => fail(failure(status, code, message)));
+  const fl = await run([decodeSignature, checkKeySnapshot, resolveKeys, checkSignature, checkTofu, checkExpiry, checkBlockResources, checkBlockRevocation, checkKeyPublished]);
+  if (fl) return fail(fl);
+  await recordTofu(c);
+  return c.r;
+}
 
+function checkFields({ f, block, r }: BlockCheck): BlockFailure | undefined {
   // SPEC 5.4 step 1: an unknown version comes first, so fields added by later formats read as "unsupported", not "malformed"
-  if (f.v !== undefined && !block.errors.includes(`duplicate key "v"`) && !SUPPORTED_VERSIONS.has(f.v)) return fail("unsupported", "unsupported-version", `unsupported version "${f.v}"`);
-  if (block.unknownKeys?.length) return fail("malformed", "unknown-field", block.errors.join("; "));
-  if (block.errors.length) return fail("malformed", "malformed", block.errors.join("; "));
+  if (f.v !== undefined && !block.errors.includes(`duplicate key "v"`) && !SUPPORTED_VERSIONS.has(f.v)) return failure("unsupported", "unsupported-version", `unsupported version "${f.v}"`);
+  if (block.unknownKeys?.length) return failure("malformed", "unknown-field", block.errors.join("; "));
+  if (block.errors.length) return failure("malformed", "malformed", block.errors.join("; "));
   if (!TS_RE.test(f.ts!)) r.warnings.push(`ts "${f.ts}" is not in YYYY-MM-DDTHH:MM:SSZ form`);
   const sem = validateSemantics(f);
-  if (sem) return fail("malformed", "malformed", sem);
+  if (sem) return failure("malformed", "malformed", sem);
   // SPEC 5.7: a resource hash prefix this version does not define
   const resHash = f.resources !== undefined ? parseResources(f.resources).unsupportedHash : undefined;
-  if (resHash) return fail("unsupported", "unsupported-hash", `unsupported resource hash "${resHash}"`);
+  if (resHash) return failure("unsupported", "unsupported-hash", `unsupported resource hash "${resHash}"`);
+  return undefined;
+}
 
-  // 1. document hash
+async function checkHash(c: BlockCheck): Promise<BlockFailure | undefined> {
+  const { f, r } = c;
   const hi = f.hash!.indexOf(":");
   const hashAlg = f.hash!.slice(0, hi);
-  if (hi < 0 || !isSupportedHash(hashAlg)) return fail("unsupported", "unsupported-hash", `unsupported hash "${f.hash}"`);
-  const slice = text.slice(0, block.start);
+  if (hi < 0 || !isSupportedHash(hashAlg)) return failure("unsupported", "unsupported-hash", `unsupported hash "${f.hash}"`);
+  c.hashAlg = hashAlg;
+  const slice = c.text.slice(0, c.block.start);
   let input: Uint8Array;
   if (f.scope !== undefined) {
     const sc = scopedHashInput(slice, f.scope);
-    if (!sc.ok) return fail(sc.code === "malformed" ? "malformed" : "invalid", sc.code, sc.message);
+    if (!sc.ok) return failure(sc.code === "malformed" ? "malformed" : "invalid", sc.code, sc.message);
     input = utf8(sc.input);
     r.partial = { sections: sc.ids };
   } else {
@@ -306,149 +357,162 @@ export async function verifyBlock(text: string, block: ParsedBlock, opts: Verify
   r.computedHash = `${hashAlg}:${toHex(await digest(hashAlg, input))}`;
   // SPEC 5.3: uppercase hex is rejected, not normalized
   r.hashOk = r.computedHash === f.hash!.toLowerCase() && f.hash === f.hash!.toLowerCase();
-  if (!r.hashOk) return fail("invalid", "hash-mismatch", r.partial ? "a signed section was modified after this signature" : "document content was modified after this signature");
+  if (!r.hashOk) return failure("invalid", "hash-mismatch", r.partial ? "a signed section was modified after this signature" : "document content was modified after this signature");
+  return undefined;
+}
 
-  // SPEC 4.6: a tsa block is checked against its token; there is no key to resolve
-  if (f.method === "tsa") return verifyTsaBlock(r, f, hashAlg, opts, fail);
-
-  // 2. alg and sig encoding
-  const alg = f.alg!;
-  if (!SUPPORTED_ALGS.has(alg)) return fail("unsupported", "unsupported-alg", `unsupported alg "${alg}"`);
+async function decodeSignature(c: BlockCheck): Promise<BlockFailure | undefined> {
+  const { f, r } = c;
+  c.alg = f.alg!;
+  if (!SUPPORTED_ALGS.has(c.alg)) return failure("unsupported", "unsupported-alg", `unsupported alg "${c.alg}"`);
   const sigText = unfoldBinary(f.sig!);
-  if (!sigText.startsWith("base64:")) return fail("malformed", "malformed", 'sig must start with "base64:"');
-  let sig: Uint8Array;
+  if (!sigText.startsWith("base64:")) return failure("malformed", "malformed", 'sig must start with "base64:"');
   try {
-    sig = fromBase64(sigText.slice(7));
+    c.sig = fromBase64(sigText.slice(7));
   } catch {
-    return fail("malformed", "malformed", "sig is not valid base64");
+    return failure("malformed", "malformed", "sig is not valid base64");
   }
-
-  if (alg === "openpgp") {
-    const pre = checkSignaturePacket(sig, f.fpr!);
-    if (!pre.ok) return fail(pre.status, pre.code, pre.message);
+  if (c.alg === "openpgp") {
+    const pre = checkSignaturePacket(c.sig, f.fpr!);
+    if (!pre.ok) return failure(pre.status, pre.code, pre.message);
   }
-
-  const payload = signedPayload(f);
-  let webauthnData: { authData: Uint8Array; clientData: Uint8Array } | undefined;
-  if (alg === "webauthn-es256") {
-    const wa = await checkWebAuthnData(f, payload);
+  c.payload = signedPayload(f);
+  if (c.alg === "webauthn-es256") {
+    const wa = await checkWebAuthnData(f, c.payload);
     if (wa.info) r.webauthn = wa.info;
-    if (!wa.ok) return fail(wa.code === "malformed" ? "malformed" : "invalid", wa.code, wa.message);
-    webauthnData = { authData: wa.authData!, clientData: wa.clientData! };
+    if (!wa.ok) return failure(wa.code === "malformed" ? "malformed" : "invalid", wa.code, wa.message);
+    c.webauthn = { authData: wa.authData!, clientData: wa.clientData! };
     if (wa.info.rpId === "localhost") r.warnings.push("webauthn: rp_id is localhost (development signature)");
   }
-  // ed25519 and webauthn-es256; a string is a malformed signature
-  const findKey = async (cands: CandidateKey[]): Promise<CandidateKey | undefined | string> => {
-    try {
-      for (const k of cands) {
-        if (webauthnData ? await verifyWebAuthnSignature(k.key, sig, webauthnData.authData, webauthnData.clientData) : await ed25519Verify(k.key, sig, payload)) return k;
-      }
-    } catch (e) {
-      return (e as Error).message;
+  return undefined;
+}
+
+// ed25519 and webauthn-es256; a string is a malformed signature
+async function findKey(c: BlockCheck, cands: CandidateKey[]): Promise<CandidateKey | undefined | string> {
+  try {
+    for (const k of cands) {
+      if (c.webauthn ? await verifyWebAuthnSignature(k.key, c.sig, c.webauthn.authData, c.webauthn.clientData) : await ed25519Verify(k.key, c.sig, c.payload)) return k;
     }
-    return undefined;
-  };
-
-  // SPEC 4.5: a key snapshot is checked first, so a bad signature is invalid even when the published key cannot be reached
-  let snapshot: CandidateKey | undefined;
-  if (f.pubkey !== undefined && KEY_SNAPSHOT_METHODS.has(f.method!)) {
-    const s = await keySnapshot(f, alg);
-    if (typeof s === "string") return fail("malformed", "malformed", s);
-    const m = await findKey([s]);
-    if (typeof m === "string") return fail("malformed", "malformed", m);
-    if (!m) return fail("invalid", "bad-signature", "signature does not verify with the embedded key");
-    snapshot = s;
+  } catch (e) {
+    return (e as Error).message;
   }
+  return undefined;
+}
 
-  // 3. resolve keys
+// SPEC 4.5: a key snapshot is checked first, so a bad signature is invalid even when the published key cannot be reached
+async function checkKeySnapshot(c: BlockCheck): Promise<BlockFailure | undefined> {
+  if (c.f.pubkey === undefined || !KEY_SNAPSHOT_METHODS.has(c.f.method!)) return undefined;
+  const s = await keySnapshot(c.f, c.alg);
+  if (typeof s === "string") return failure("malformed", "malformed", s);
+  const m = await findKey(c, [s]);
+  if (typeof m === "string") return failure("malformed", "malformed", m);
+  if (!m) return failure("invalid", "bad-signature", "signature does not verify with the embedded key");
+  c.snapshot = s;
+  return undefined;
+}
+
+async function resolveKeys(c: BlockCheck): Promise<BlockFailure | undefined> {
+  const { f, opts } = c;
   const resolver = (opts.resolvers ?? {})[f.method!] ?? DEFAULT_RESOLVERS[f.method!];
-  if (!resolver) return fail("unsupported", "unsupported-method", `unknown method "${f.method}"`);
-  let keys: CandidateKey[] = [];
-  let notPublished: string | undefined;
+  if (!resolver) return failure("unsupported", "unsupported-method", `unknown method "${f.method}"`);
   try {
     const res = await resolver(f, opts);
-    keys = res.keys.filter((k) => k.alg === keyTypeFor(alg));
-    r.warnings.push(...res.warnings);
+    c.keys = res.keys.filter((k) => k.alg === keyTypeFor(c.alg));
+    c.r.warnings.push(...res.warnings);
   } catch (e) {
-    if (e instanceof ResolutionError) {
-      if (e.kind === "unsupported") return fail("unsupported", "unsupported-method", e.message);
-      if (e.kind === "malformed") return fail("malformed", "malformed", e.message);
-      if (e.kind === "not-found" && snapshot) notPublished = e.message;
-      else return fail("unresolved", e.kind, e.message);
-    } else return fail("unresolved", "network", (e as Error).message);
+    if (!(e instanceof ResolutionError)) return failure("unresolved", "network", (e as Error).message);
+    if (e.kind === "unsupported") return failure("unsupported", "unsupported-method", e.message);
+    if (e.kind === "malformed") return failure("malformed", "malformed", e.message);
+    if (e.kind !== "not-found" || !c.snapshot) return failure("unresolved", e.kind, e.message);
+    c.notPublished = e.message;
   }
+  const snapshot = c.snapshot;
   if (snapshot) {
-    const published = keys.find((k) => bytesEqual(k.key, snapshot.key));
-    if (published) keys = [published];
+    const published = c.keys.find((k) => bytesEqual(k.key, snapshot.key));
+    if (published) c.keys = [published];
     else {
-      notPublished ??= `${f.signer} does not publish the embedded key now`;
-      keys = [snapshot];
+      c.notPublished ??= `${f.signer} does not publish the embedded key now`;
+      c.keys = [snapshot];
     }
   }
+  return undefined;
+}
 
-  // 4. signature
+async function checkSignature(c: BlockCheck): Promise<BlockFailure | undefined> {
+  const { f, r, keys } = c;
   let matched: CandidateKey | undefined;
-  if (alg === "openpgp") {
-    const now = Math.floor((opts.now ?? new Date()).getTime() / 1000);
+  if (c.alg === "openpgp") {
+    const now = Math.floor((c.opts.now ?? new Date()).getTime() / 1000);
     const certs = keys.map((k) => ({ bytes: k.key, source: k.source.split(" ")[0] as PgpAttempt["source"] }));
-    const chk = await verifyPgpSignature(sig, f, payload, certs, now);
+    const chk = await verifyPgpSignature(c.sig, f, c.payload, certs, now);
     if (chk.info) r.pgp = chk.info;
-    if (chk.status !== "valid") return fail(chk.status, chk.code, chk.message);
+    if (chk.status !== "valid") return failure(chk.status, chk.code, chk.message);
     r.warnings.push(...chk.warnings);
     matched = keys.find((k) => k.source.startsWith(chk.info.keySource)) ?? keys[0];
   } else {
-    const m = await findKey(keys);
-    if (typeof m === "string") return fail("malformed", "malformed", m);
+    const m = await findKey(c, keys);
+    if (typeof m === "string") return failure("malformed", "malformed", m);
     matched = m;
   }
-  if (!matched) return fail("invalid", "bad-signature", snapshot ? "signature does not verify with the embedded key" : "signature does not verify with the signer's key(s)");
+  if (!matched) return failure("invalid", "bad-signature", c.snapshot ? "signature does not verify with the embedded key" : "signature does not verify with the signer's key(s)");
   r.key = { source: matched.source };
+  return undefined;
+}
 
-  // SPEC 4.4: a stored tofu binding must match, and is only written once the whole block verified
-  let tofuStatus: TofuStatus | undefined;
-  const pending = PENDING_TOFU.get(opts);
-  if (f.method === "tofu" && f.pubkey && opts.tofuStore) {
-    // SPEC 4.4: an unconfirmed key from an earlier block of this document counts as recorded for the blocks after it
-    const unconfirmed = pending?.get(f.signer!);
-    const prev = unconfirmed ?? (await opts.tofuStore.get(f.signer!));
-    if (prev !== undefined && prev !== f.pubkey && !opts.acceptNewTofuKey) return fail("invalid", "key-changed", `tofu: the key for signer "${f.signer}" differs from the ${unconfirmed ? "one in an earlier signature" : "stored one"} (${prev})`);
-    tofuStatus = prev === undefined || (unconfirmed !== undefined && unconfirmed === f.pubkey) ? "new" : prev === f.pubkey ? "known" : "replaced";
-  }
+// SPEC 4.4: a stored tofu binding must match, and is only written once the whole block verified (recordTofu)
+async function checkTofu(c: BlockCheck): Promise<BlockFailure | undefined> {
+  const { f, opts } = c;
+  if (f.method !== "tofu" || !f.pubkey || !opts.tofuStore) return undefined;
+  // SPEC 4.4: an unconfirmed key from an earlier block of this document counts as recorded for the blocks after it
+  const unconfirmed = PENDING_TOFU.get(opts)?.get(f.signer!);
+  const prev = unconfirmed ?? (await opts.tofuStore.get(f.signer!));
+  if (prev !== undefined && prev !== f.pubkey && !opts.acceptNewTofuKey) return failure("invalid", "key-changed", `tofu: the key for signer "${f.signer}" differs from the ${unconfirmed ? "one in an earlier signature" : "stored one"} (${prev})`);
+  c.tofuStatus = prev === undefined || (unconfirmed !== undefined && unconfirmed === f.pubkey) ? "new" : prev === f.pubkey ? "known" : "replaced";
+  return undefined;
+}
 
-  // 5. expiry
-  if (f.expires && (opts.now ?? new Date()).getTime() > Date.parse(f.expires)) return fail("invalid", "expired", `signature expired at ${f.expires}`);
+function checkExpiry({ f, opts }: BlockCheck): BlockFailure | undefined {
+  if (f.expires && (opts.now ?? new Date()).getTime() > Date.parse(f.expires)) return failure("invalid", "expired", `signature expired at ${f.expires}`);
+  return undefined;
+}
 
-  // 6. resources
-  if (f.resources) {
-    r.resources = await checkResources(parseResources(f.resources).entries, opts);
-    const bad = r.resources.find((x) => x.status === "mismatch");
-    if (bad) return fail("invalid", "resource-mismatch", `resource ${bad.ref} does not match its hash`);
-    const missing = r.resources.find((x) => x.status === "missing");
-    if (missing) return fail("invalid", "resource-missing", `resource ${missing.ref} is missing`);
-    const unreachable = r.resources.find((x) => x.status === "unreachable");
-    if (unreachable) return fail("unresolved", "network", `resource ${unreachable.ref} could not be fetched: ${unreachable.detail}`);
-    const unchecked = r.resources.filter((x) => x.status === "not-checked");
-    if (unchecked.length) r.warnings.push(`${unchecked.length} resource(s) not checked: ${unchecked.map((x) => x.ref).join(", ")}`);
-  }
+async function checkBlockResources({ f, r, opts }: BlockCheck): Promise<BlockFailure | undefined> {
+  if (!f.resources) return undefined;
+  r.resources = await checkResources(parseResources(f.resources).entries, opts);
+  const bad = r.resources.find((x) => x.status === "mismatch");
+  if (bad) return failure("invalid", "resource-mismatch", `resource ${bad.ref} does not match its hash`);
+  const missing = r.resources.find((x) => x.status === "missing");
+  if (missing) return failure("invalid", "resource-missing", `resource ${missing.ref} is missing`);
+  const unreachable = r.resources.find((x) => x.status === "unreachable");
+  if (unreachable) return failure("unresolved", "network", `resource ${unreachable.ref} could not be fetched: ${unreachable.detail}`);
+  const unchecked = r.resources.filter((x) => x.status === "not-checked");
+  if (unchecked.length) r.warnings.push(`${unchecked.length} resource(s) not checked: ${unchecked.map((x) => x.ref).join(", ")}`);
+  return undefined;
+}
 
-  // 7. revocation
-  if (f.revocation_url) {
-    r.revocation = await checkRevocation(f, opts);
-    if (r.revocation.status === "revoked") return fail("invalid", "revoked", `signature was revoked by its signer (${f.revocation_url})`);
-    // SPEC 5.9 step 4: blocking the fetch must not hide a revocation
-    if (r.revocation.failure) return fail("unresolved", r.revocation.failure, `revocation list could not be checked: ${r.revocation.detail}`);
-    if (r.revocation.status === "not-checked") r.warnings.push(`revocation not checked: ${r.revocation.detail}`);
-  }
+async function checkBlockRevocation({ f, r, opts }: BlockCheck): Promise<BlockFailure | undefined> {
+  if (!f.revocation_url) return undefined;
+  const rev = await checkRevocation(f, opts);
+  r.revocation = rev;
+  if (rev.status === "revoked") return failure("invalid", "revoked", `signature was revoked by its signer (${f.revocation_url})`);
+  // SPEC 5.9 step 4: blocking the fetch must not hide a revocation
+  if (rev.failure) return failure("unresolved", rev.failure, `revocation list could not be checked: ${rev.detail}`);
+  if (rev.status === "not-checked") r.warnings.push(`revocation not checked: ${rev.detail}`);
+  return undefined;
+}
 
+// SPEC 4.5: the signature holds with the embedded key, but nobody vouches for that key now; verifyDocument adds T(k)
+function checkKeyPublished({ f, r, notPublished }: BlockCheck): BlockFailure | undefined {
   if (r.partial) r.warnings.push(`partial signature: covers only section(s) ${r.partial.sections.join(", ")}`);
-  // SPEC 4.5: the signature holds with the embedded key, but nobody vouches for that key now; verifyDocument adds T(k)
-  if (notPublished) return fail("unresolved", "key-not-published", `the signature verifies with the embedded key, which ${f.signer} does not publish now (${notPublished})`);
-  if (tofuStatus) {
-    r.tofu = { status: tofuStatus, fingerprint: await keyFingerprint(f.pubkey!) };
-    if (tofuStatus === "new" && opts.confirmNewTofuKeys) pending?.set(f.signer!, f.pubkey!);
-    else if (tofuStatus !== "known") await opts.tofuStore!.set(f.signer!, f.pubkey!);
-  }
-  return r;
+  if (notPublished) return failure("unresolved", "key-not-published", `the signature verifies with the embedded key, which ${f.signer} does not publish now (${notPublished})`);
+  return undefined;
+}
+
+async function recordTofu({ f, r, opts, tofuStatus }: BlockCheck): Promise<void> {
+  if (!tofuStatus) return;
+  r.tofu = { status: tofuStatus, fingerprint: await keyFingerprint(f.pubkey!) };
+  if (tofuStatus === "new" && opts.confirmNewTofuKeys) PENDING_TOFU.get(opts)?.set(f.signer!, f.pubkey!);
+  else if (tofuStatus !== "known") await opts.tofuStore!.set(f.signer!, f.pubkey!);
 }
 
 async function keySnapshot(f: Record<string, string>, alg: string): Promise<CandidateKey | string> {
@@ -536,8 +600,6 @@ function blockTimes(sigs: BlockResult[]): void {
   }
 }
 
-// SPEC 5.2: every block hashes the document from the start, so the chain length is bounded
-export const MAX_CHAIN_BLOCKS = 256;
 
 const PENDING_TOFU = new WeakMap<VerifyOptions, Map<string, string>>();
 

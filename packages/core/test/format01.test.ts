@@ -198,7 +198,7 @@ test("require: ABNF, attributes, and where they may appear", () => {
   err("tofu:bob user_verified", /needs pubkey=/);
   err("dns:a.example pubkey=ed25519:AAAA", /only allowed on tofu/);
   err("tofu:bob pubkey=ed25519:AAAA", /pubkey=/);
-  err("dns:a.example role=Approver", /role must match/);
+  err("dns:a.example role=Approver", /role must be one word/);
   err("dns:a.example\nstep\n  dns:b.example", /before the first "step"/);
   err("step\nstep\n  dns:a.example", /step 1 has no requirement/);
   err("step any=3\n  dns:a.example\n  dns:b.example", /any=3 of 2/);

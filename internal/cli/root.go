@@ -354,13 +354,11 @@ func validRole(s string) error {
 	if e := optionalValue(s); e != nil {
 		return e
 	}
-	if !roleWord.MatchString(s) {
+	if mdsig.CheckRole(s) != "" {
 		return errors.New(i18n.T("launcher.bad_role"))
 	}
 	return nil
 }
-
-var roleWord = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
 func launchSign() error {
 	file, err := chooseFile(true)
@@ -368,14 +366,12 @@ func launchSign() error {
 		return err
 	}
 	showNextCandidates(file)
-	o := &signOptions{method: "git-hosting", interactive: true}
-	if err := runForm(huh.NewSelect[string]().Title(i18n.T("launcher.method")).Options(
-		huh.NewOption(i18n.T("launcher.method.git-hosting"), "git-hosting"),
-		huh.NewOption(i18n.T("launcher.method.dns"), "dns"),
-		huh.NewOption(i18n.T("launcher.method.tofu"), "tofu"),
-		huh.NewOption(i18n.T("launcher.method.pgp"), "pgp"),
-		huh.NewOption(i18n.T("launcher.method.directory"), "directory"),
-	).Value(&o.method)); err != nil {
+	o := &signOptions{keyOptions: keyOptions{method: "git-hosting"}, interactive: true}
+	var methodOpts []huh.Option[string]
+	for _, m := range mdsig.SignerMethods() {
+		methodOpts = append(methodOpts, huh.NewOption(i18n.T("launcher.method."+m), m))
+	}
+	if err := runForm(huh.NewSelect[string]().Title(i18n.T("launcher.method")).Options(methodOpts...).Value(&o.method)); err != nil {
 		return err
 	}
 	answered(i18n.T("launcher.method"), i18n.T("launcher.method."+o.method))

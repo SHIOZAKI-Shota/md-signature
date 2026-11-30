@@ -46,10 +46,13 @@ func TestHelpJapaneseComplete(t *testing.T) {
 				return
 			}
 			k := "flag." + key + " --" + f.Name
-			if _, ok := i18n.Help(k); !ok {
+			if _, ok := i18n.Help(k); ok {
+				used[k] = true
+			} else if _, ok := i18n.Help("flag.--" + f.Name); ok {
+				used["flag.--"+f.Name] = true
+			} else {
 				t.Errorf("no Japanese help for %s", k)
 			}
-			used[k] = true
 		})
 	})
 	for _, k := range i18n.HelpKeys(i18n.JA) {

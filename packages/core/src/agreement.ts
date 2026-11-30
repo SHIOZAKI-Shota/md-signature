@@ -1,5 +1,7 @@
-import { ROLE_RE, checkSignerId, decodeKeyValue, isLdhDomain, sameKeyValue } from "./identity.ts";
+import { ROLE_RE, ROLE_RULE, checkSignerId, decodeKeyValue, isLdhDomain, sameKeyValue } from "./identity.ts";
 import { parseListLine, type AttrKind } from "./listline.ts";
+import { REQUIRE_METHODS, USER_VERIFIED_METHODS } from "./methods.ts";
+import { MAX_REQUIRE_LINES, MAX_REQUIRE_STEPS } from "./registry.ts";
 
 // --- require (SPEC 5.8)
 
@@ -49,16 +51,11 @@ export interface ParsedRequire {
   hints: string[];
 }
 
-export const REQUIRE_METHODS: ReadonlySet<string> = new Set(["dns", "git-hosting", "tofu", "pgp", "directory"]);
-// SPEC 5.8.10: minimum limits every verifier supports
-export const MAX_REQUIRE_LINES = 64;
-export const MAX_REQUIRE_STEPS = 16;
 
 const REQ_ATTRS: Record<string, AttrKind> = { role: "value", user_verified: "flag", member_of: "value", pubkey: "value" };
 const ATTR_ORDER = ["role", "user_verified", "member_of", "pubkey"] as const;
 const METHOD_RE = /^[a-z][a-z0-9-]*$/;
 const COUNT_RE = /^[1-9][0-9]{0,3}$/;
-const USER_VERIFIED_METHODS = new Set(["dns", "directory", "tofu"]);
 
 export function formatRequirement(r: { method: string; signer: string; attributes?: RequirementAttributes; role?: string }): string {
   const a: RequirementAttributes = { ...(r.role ? { role: r.role } : {}), ...(r.attributes ?? {}) };
@@ -108,86 +105,115 @@ function checkPattern(method: string, signer: string): string | null {
   return `"${method}:${signer}" is not one of the patterns dns:*, dns:*.<domain>, directory:*, directory:*@<domain>, pgp:*, pgp:*@<domain>, git-hosting:*`;
 }
 
+// same steps as ParseRequire in agreement.go
+interface RequireParser {
+  readonly declaredBy: number;
+  readonly errors: string[];
+  readonly unsupported: string[];
+  readonly hints: string[];
+  readonly steps: RequireStep[];
+  order: OrderMode;
+  implicit?: RequireStep; // requirement lines before any "step" line
+}
+
 export function parseRequire(value: string, declaredBy = 0): ParsedRequire {
-  const errors: string[] = [];
-  const unsupported: string[] = [];
-  const hints: string[] = [];
+  const q: RequireParser = { declaredBy, errors: [], unsupported: [], hints: [], steps: [], order: "pending" };
   const raws = value.split("\n");
-  let order: OrderMode = "pending";
-  const steps: RequireStep[] = [];
-  let implicit: RequireStep | undefined;
-  raws.forEach((raw, i) => {
-    const lineNo = i + 1;
-    const text = raw.replace(/^ +/, "");
-    const word = text.split(" ")[0]!;
-    if (raw.includes("\t")) hints.push(`require line ${lineNo}: tabs are not allowed; indent with spaces`);
-    if (word === "order") {
-      if (/^order (pending|guide|strict)$/.test(text)) hints.push(`require line ${lineNo}: write "order mode=${text.slice(6)}" (format 0.1)`);
-      if (i !== 0) return void errors.push(`require line ${lineNo}: "order" must be the first line`);
-      const { line, error } = parseListLine(raw, { mode: "value" });
-      if (!line) return void errors.push(`require line ${lineNo}: ${error}`);
-      if (line.unknown.length) return void unsupported.push(`require line ${lineNo}: unknown attribute "${line.unknown[0]}"`);
-      const mode = line.attrs.get("mode");
-      if (mode !== "pending" && mode !== "guide" && mode !== "strict") return void errors.push(`require line ${lineNo}: expected "order mode=pending|guide|strict"`);
-      order = mode;
-      return;
-    }
-    if (word === "step") {
-      const legacy = /^step [1-9][0-9]*(?: any ([1-9][0-9]*))?$/.exec(text);
-      if (legacy) hints.push(`require line ${lineNo}: write "step${legacy[1] ? ` any=${legacy[1]}` : ""}"; steps are numbered by their position (format 0.1)`);
-      if (implicit) return void errors.push(`require line ${lineNo}: a requirement line cannot come before the first "step" line`);
-      const { line, error } = parseListLine(raw, { any: "value" });
-      if (!line) return void errors.push(`require line ${lineNo}: ${error}`);
-      if (line.unknown.length) return void unsupported.push(`require line ${lineNo}: unknown attribute "${line.unknown[0]}"`);
-      const any = line.attrs.get("any");
-      if (any !== undefined && !COUNT_RE.test(String(any))) return void errors.push(`require line ${lineNo}: any= needs a count from 1 to 9999`);
-      steps.push({ step: steps.length + 1, any: any === undefined ? null : Number(any), lines: [] });
-      return;
-    }
-    const { line, error } = parseListLine(raw, REQ_ATTRS);
-    if (!line) return void errors.push(`require line ${lineNo}: ${error}`);
-    const target = steps[steps.length - 1] ?? (implicit ??= { step: 1, any: null, lines: [] });
-    const c = line.target.indexOf(":");
-    const method = c > 0 ? line.target.slice(0, c) : "";
-    const signer = c > 0 ? line.target.slice(c + 1) : "";
-    if (!METHOD_RE.test(method) || !signer) return void errors.push(`require line ${lineNo}: expected "<method>:<signer> [attribute ...]", got ${JSON.stringify(raw)}`);
-    if (method === "tsa") return void errors.push(`require line ${lineNo}: a tsa block cannot be required`);
-    if (line.unknown.length) {
-      if (line.unknown.length === 1 && line.attrs.size === 1 && ROLE_RE.test(line.unknown[0]!)) hints.push(`require line ${lineNo}: write the role as "role=${line.unknown[0]}" (format 0.1)`);
-      return void unsupported.push(`require line ${lineNo}: unknown attribute "${line.unknown[0]}"`);
-    }
-    if (!REQUIRE_METHODS.has(method)) return void unsupported.push(`require line ${lineNo}: unknown method "${method}"`);
-    const pattern = signer.includes("*");
-    const se = pattern ? checkPattern(method, signer) : checkSignerId(method, signer);
-    if (se) return void errors.push(`require line ${lineNo}: ${se}`);
-    const attributes: RequirementAttributes = {};
-    const role = line.attrs.get("role");
-    if (role !== undefined) {
-      if (!ROLE_RE.test(String(role))) return void errors.push(`require line ${lineNo}: role must match [a-z0-9][a-z0-9._-]*`);
-      attributes.role = String(role);
-    }
-    const pubkey = line.attrs.get("pubkey");
-    if (pubkey !== undefined) {
-      if (method !== "tofu") return void errors.push(`require line ${lineNo}: pubkey= is only allowed on tofu lines`);
-      const k = decodeKeyValue(String(pubkey));
-      if (!k || (k.type !== "ed25519" && k.type !== "es256")) return void errors.push(`require line ${lineNo}: pubkey= must be ed25519:<base64> or es256:<base64>`);
-      attributes.pubkey = String(pubkey);
-    }
-    if (line.attrs.has("user_verified")) {
-      if (!USER_VERIFIED_METHODS.has(method)) return void errors.push(`require line ${lineNo}: user_verified is only allowed on dns, directory, and tofu lines`);
-      // SPEC 5.8.2: anyone can make a tofu key, so the key has to be pinned
-      if (method === "tofu" && !attributes.pubkey) return void errors.push(`require line ${lineNo}: user_verified on a tofu line needs pubkey=`);
-      attributes.user_verified = true;
-    }
-    const member = line.attrs.get("member_of");
-    if (member !== undefined) {
-      if (method === "tofu") return void errors.push(`require line ${lineNo}: member_of is not allowed on tofu lines`);
-      if (!parseRosterRef(String(member))) return void errors.push(`require line ${lineNo}: member_of must be an https URL (no userinfo, fragment, or port other than 443) or dns:<domain>`);
-      attributes.member_of = String(member);
-    }
-    target.lines.push({ method, signer, pattern, attributes, declaredBy, step: target.step, any: target.any, line: lineNo });
-  });
-  if (implicit) steps.push(implicit);
+  raws.forEach((raw, i) => parseRequireLine(q, i + 1, raw));
+  if (q.implicit) q.steps.push(q.implicit);
+  checkRequireSteps(q);
+  const { steps, errors, unsupported, hints, order } = q;
+  const overLimit =
+    raws.length > MAX_REQUIRE_LINES ? `require has ${raws.length} lines (verifiers need to support only ${MAX_REQUIRE_LINES})` : steps.length > MAX_REQUIRE_STEPS ? `require has ${steps.length} steps (verifiers need to support only ${MAX_REQUIRE_STEPS})` : undefined;
+  return { spec: { order, steps }, requirements: steps.flatMap((s) => s.lines), errors, unsupported, ...(overLimit ? { overLimit } : {}), hints };
+}
+
+function parseRequireLine(q: RequireParser, lineNo: number, raw: string): void {
+  const text = raw.replace(/^ +/, "");
+  if (raw.includes("\t")) q.hints.push(`require line ${lineNo}: tabs are not allowed; indent with spaces`);
+  const word = text.split(" ")[0]!;
+  if (word === "order") parseOrderLine(q, lineNo, raw, text);
+  else if (word === "step") parseStepLine(q, lineNo, raw, text);
+  else parseRequirementLine(q, lineNo, raw);
+}
+
+function parseOrderLine(q: RequireParser, lineNo: number, raw: string, text: string): void {
+  if (/^order (pending|guide|strict)$/.test(text)) q.hints.push(`require line ${lineNo}: write "order mode=${text.slice(6)}" (format 0.1)`);
+  if (lineNo !== 1) return void q.errors.push(`require line ${lineNo}: "order" must be the first line`);
+  const { line, error } = parseListLine(raw, { mode: "value" });
+  if (!line) return void q.errors.push(`require line ${lineNo}: ${error}`);
+  if (line.unknown.length) return void q.unsupported.push(`require line ${lineNo}: unknown attribute "${line.unknown[0]}"`);
+  const mode = line.attrs.get("mode");
+  if (mode !== "pending" && mode !== "guide" && mode !== "strict") return void q.errors.push(`require line ${lineNo}: expected "order mode=pending|guide|strict"`);
+  q.order = mode;
+}
+
+function parseStepLine(q: RequireParser, lineNo: number, raw: string, text: string): void {
+  const legacy = /^step [1-9][0-9]*(?: any ([1-9][0-9]*))?$/.exec(text);
+  if (legacy) q.hints.push(`require line ${lineNo}: write "step${legacy[1] ? ` any=${legacy[1]}` : ""}"; steps are numbered by their position (format 0.1)`);
+  if (q.implicit) return void q.errors.push(`require line ${lineNo}: a requirement line cannot come before the first "step" line`);
+  const { line, error } = parseListLine(raw, { any: "value" });
+  if (!line) return void q.errors.push(`require line ${lineNo}: ${error}`);
+  if (line.unknown.length) return void q.unsupported.push(`require line ${lineNo}: unknown attribute "${line.unknown[0]}"`);
+  const any = line.attrs.get("any");
+  if (any !== undefined && !COUNT_RE.test(String(any))) return void q.errors.push(`require line ${lineNo}: any= needs a count from 1 to 9999`);
+  q.steps.push({ step: q.steps.length + 1, any: any === undefined ? null : Number(any), lines: [] });
+}
+
+function parseRequirementLine(q: RequireParser, lineNo: number, raw: string): void {
+  const { line, error } = parseListLine(raw, REQ_ATTRS);
+  if (!line) return void q.errors.push(`require line ${lineNo}: ${error}`);
+  // a line that parses opens the implicit step even when it is rejected below, so a later "step" line is an error
+  const target = q.steps[q.steps.length - 1] ?? (q.implicit ??= { step: 1, any: null, lines: [] });
+  const c = line.target.indexOf(":");
+  const method = c > 0 ? line.target.slice(0, c) : "";
+  const signer = c > 0 ? line.target.slice(c + 1) : "";
+  if (!METHOD_RE.test(method) || !signer) return void q.errors.push(`require line ${lineNo}: expected "<method>:<signer> [attribute ...]", got ${JSON.stringify(raw)}`);
+  if (method === "tsa") return void q.errors.push(`require line ${lineNo}: a tsa block cannot be required`);
+  if (line.unknown.length) {
+    if (line.unknown.length === 1 && line.attrs.size === 1 && ROLE_RE.test(line.unknown[0]!)) q.hints.push(`require line ${lineNo}: write the role as "role=${line.unknown[0]}" (format 0.1)`);
+    return void q.unsupported.push(`require line ${lineNo}: unknown attribute "${line.unknown[0]}"`);
+  }
+  if (!REQUIRE_METHODS.has(method)) return void q.unsupported.push(`require line ${lineNo}: unknown method "${method}"`);
+  const pattern = signer.includes("*");
+  const se = pattern ? checkPattern(method, signer) : checkSignerId(method, signer);
+  if (se) return void q.errors.push(`require line ${lineNo}: ${se}`);
+  const attributes = requirementAttributes(method, line.attrs);
+  if (typeof attributes === "string") return void q.errors.push(`require line ${lineNo}: ${attributes}`);
+  target.lines.push({ method, signer, pattern, attributes, declaredBy: q.declaredBy, step: target.step, any: target.any, line: lineNo });
+}
+
+// a string is the reason the line is rejected
+function requirementAttributes(method: string, attrs: ReadonlyMap<string, string | true>): RequirementAttributes | string {
+  const out: RequirementAttributes = {};
+  const role = attrs.get("role");
+  if (role !== undefined) {
+    if (!ROLE_RE.test(String(role))) return ROLE_RULE;
+    out.role = String(role);
+  }
+  const pubkey = attrs.get("pubkey");
+  if (pubkey !== undefined) {
+    if (method !== "tofu") return "pubkey= is only allowed on tofu lines";
+    const k = decodeKeyValue(String(pubkey));
+    if (!k || (k.type !== "ed25519" && k.type !== "es256")) return "pubkey= must be ed25519:<base64> or es256:<base64>";
+    out.pubkey = String(pubkey);
+  }
+  if (attrs.has("user_verified")) {
+    if (!USER_VERIFIED_METHODS.has(method)) return "user_verified is only allowed on dns, directory, and tofu lines";
+    // SPEC 5.8.2: anyone can make a tofu key, so the key has to be pinned
+    if (method === "tofu" && !out.pubkey) return "user_verified on a tofu line needs pubkey=";
+    out.user_verified = true;
+  }
+  const member = attrs.get("member_of");
+  if (member !== undefined) {
+    if (method === "tofu") return "member_of is not allowed on tofu lines";
+    if (!parseRosterRef(String(member))) return "member_of must be an https URL (no userinfo, fragment, or port other than 443) or dns:<domain>";
+    out.member_of = String(member);
+  }
+  return out;
+}
+
+function checkRequireSteps({ steps, errors, unsupported, order }: RequireParser): void {
   if (!steps.length && !errors.length && !unsupported.length) errors.push("require: no requirement lines");
   for (const s of steps) {
     if (!s.lines.length) {
@@ -210,10 +236,7 @@ export function parseRequire(value: string, declaredBy = 0): ParsedRequire {
     }
   }
   // SPEC 5.8.6: anyone can append a block, so under strict a pattern line would let a stranger cause a violation
-  if ((order as OrderMode) === "strict" && steps.some((s) => s.lines.some((l) => l.pattern))) errors.push("require: order mode=strict cannot be used with pattern lines");
-  const overLimit =
-    raws.length > MAX_REQUIRE_LINES ? `require has ${raws.length} lines (verifiers need to support only ${MAX_REQUIRE_LINES})` : steps.length > MAX_REQUIRE_STEPS ? `require has ${steps.length} steps (verifiers need to support only ${MAX_REQUIRE_STEPS})` : undefined;
-  return { spec: { order, steps }, requirements: steps.flatMap((s) => s.lines), errors, unsupported, ...(overLimit ? { overLimit } : {}), hints };
+  if (order === "strict" && steps.some((s) => s.lines.some((l) => l.pattern))) errors.push("require: order mode=strict cannot be used with pattern lines");
 }
 
 // --- evaluation
@@ -402,107 +425,137 @@ function matchStep(step: RequireStep, eligible: AgreementBlock[], qualifies: (b:
 
 const UNDETERMINED_CODES = new Set(["network", "offline"]);
 
-// SPEC 5.8.5, 5.8.6 and Appendix C evaluate()
+// SPEC 5.8.5, 5.8.6 and Appendix C evaluate(); same steps as evaluateDeclaration in agreement.go
+interface DeclarationEval {
+  readonly decl: AgreementBlock;
+  readonly spec: RequireSpec;
+  readonly declId: string;
+  readonly later: AgreementBlock[]; // blocks after the declaring one, in order
+  readonly oracle: MembershipOracle;
+  readonly used: Set<number>; // blocks used by earlier steps of this declaration
+  readonly outcomes: StepOutcome[];
+  readonly causes: Set<string>; // why the status is undetermined
+  readonly missing: MissingRequirement[];
+  readonly violations: OrderViolation[];
+  readonly satisfied: Satisfaction[];
+  readonly steps: DeclarationStep[];
+  prev: number; // the block that completed the previous step
+  firstIncomplete?: number;
+}
+
 function evaluateDeclaration(decl: AgreementBlock, parsed: ParsedRequire, blocks: AgreementBlock[], oracle: MembershipOracle) {
-  const spec = parsed.spec;
-  const d = decl.index;
-  const declId = idOf(decl.fields);
-  const later = blocks.filter((b) => b.index > d).sort((a, b) => a.index - b.index);
-  const used = new Set<number>();
-  const missing: MissingRequirement[] = [];
-  const violations: OrderViolation[] = [];
-  const satisfied: Satisfaction[] = [];
-  const outcomes: StepOutcome[] = [];
-  const steps: DeclarationStep[] = [];
-  let prev = d;
-  let firstIncomplete: number | undefined;
-  const causes = new Set<string>();
-  const qualifies = (b: AgreementBlock, l: Requirement) => targetMatches(l, b.fields) && !(l.pattern && idOf(b.fields) === declId) && attributeFailure(l, b, oracle) === null;
-
-  // SPEC 5.8.9: the first reason that applies, in this order
-  const rejectReason = (b: AgreementBlock, l: Requirement, usedBefore: Set<number>, start: number): RejectReason | null => {
-    if (b.status === "unresolved") return "unresolved";
-    if (b.status !== "valid") return "not-valid";
-    if (b.fields.scope !== undefined) return "scoped";
-    if (l.pattern && idOf(b.fields) === declId) return "self";
-    const f = attributeFailure(l, b, oracle);
-    if (f === "role") return null;
-    if (f) return f;
-    if (usedBefore.has(b.index)) return "blocked";
-    if (b.index <= start) return "early";
-    return null;
+  const e: DeclarationEval = {
+    decl, spec: parsed.spec, declId: idOf(decl.fields), oracle,
+    later: blocks.filter((b) => b.index > decl.index).sort((a, b) => a.index - b.index),
+    used: new Set(), outcomes: [], causes: new Set(), missing: [], violations: [], satisfied: [], steps: [], prev: decl.index,
   };
+  for (const s of e.spec.steps) evaluateStep(e, s);
+  const status = declarationStatus(e);
+  const { missing, violations, satisfied, steps, causes } = e;
+  return { status, missing, violations, satisfied, next: nextStep(e), steps, detail: status === "undetermined" ? [...causes].join("; ") : undefined };
+}
 
-  for (const s of spec.steps) {
-    const start = spec.order === "pending" ? prev : d;
-    const eligible = start === Infinity ? [] : later.filter((b) => b.status === "valid" && b.fields.scope === undefined && b.fields.method !== "tsa" && b.index > start && !used.has(b.index));
-    const out = matchStep(s, eligible, qualifies);
-    outcomes.push(out);
-    const done = out.k === undefined ? Infinity : spec.order === "pending" ? out.k : Math.max(out.k, prev);
-    const usedBefore = new Set(used);
-    for (const a of out.assigned) {
-      satisfied.push({ declaredBy: d, step: s.step, line: a.line.line, index: a.block });
-      used.add(a.block);
-      // SPEC 5.8.6: guide does not report a signer whose edges go only to pattern lines
-      if (s.step > 1 && spec.order !== "pending" && a.block < prev && !(spec.order === "guide" && !out.namedEdge.has(a.signer))) {
-        violations.push({ declaredBy: d, step: s.step, line: a.line.line, index: a.block, method: a.line.method, signer: later.find((b) => b.index === a.block)!.fields.signer!, order: spec.order });
-      }
-    }
-    const stepBlockedBy = out.k === undefined && firstIncomplete !== undefined && spec.order !== "guide" ? firstIncomplete : undefined;
-    steps.push({
-      step: s.step,
-      any: s.any,
-      need: out.need,
-      count: out.size,
-      complete: out.k !== undefined,
-      ...(stepBlockedBy ? { blockedBy: stepBlockedBy } : {}),
-      lines: s.lines.map((l) => ({ line: l.line, blocks: out.assigned.filter((a) => a.line === l).map((a) => a.block) })),
-    });
-    if (out.k === undefined) {
-      firstIncomplete ??= s.step;
-      const assignedSigners = new Set(out.assigned.map((a) => a.signer));
-      const filled = new Set(out.assigned.map((a) => a.line));
-      for (const l of s.lines) {
-        if (filled.has(l) && cap(s, l) !== Infinity) continue;
-        const rejected: MissingRequirement["rejected"] = [];
-        for (const b of later) {
-          if (assignedSigners.has(idOf(b.fields)) || !targetMatches(l, b.fields)) continue;
-          const reason = rejectReason(b, l, usedBefore, start);
-          if (!reason) continue;
-          rejected.push({ index: b.index, reason });
-          if (reason === "roster-unavailable") causes.add("a roster cannot be obtained");
-          if (reason === "unresolved" && UNDETERMINED_CODES.has(b.code ?? "")) causes.add(b.code === "offline" ? "offline" : "network failure");
-        }
-        const blockedBy = firstIncomplete !== s.step && spec.order !== "guide" ? firstIncomplete : undefined;
-        missing.push({ ...l, need: out.need - out.size, ...(blockedBy ? { blockedBy } : {}), rejected });
-      }
-    }
-    prev = done;
+const qualifies = (e: DeclarationEval) => (b: AgreementBlock, l: Requirement) => targetMatches(l, b.fields) && !(l.pattern && idOf(b.fields) === e.declId) && attributeFailure(l, b, e.oracle) === null;
+
+// SPEC 5.8.9: the first reason that applies, in this order
+function rejectReason(e: DeclarationEval, b: AgreementBlock, l: Requirement, usedBefore: Set<number>, start: number): RejectReason | null {
+  if (b.status === "unresolved") return "unresolved";
+  if (b.status !== "valid") return "not-valid";
+  if (b.fields.scope !== undefined) return "scoped";
+  if (l.pattern && idOf(b.fields) === e.declId) return "self";
+  const f = attributeFailure(l, b, e.oracle);
+  if (f === "role") return null;
+  if (f) return f;
+  if (usedBefore.has(b.index)) return "blocked";
+  if (b.index <= start) return "early";
+  return null;
+}
+
+function evaluateStep(e: DeclarationEval, s: RequireStep): void {
+  const start = e.spec.order === "pending" ? e.prev : e.decl.index;
+  const eligible = start === Infinity ? [] : e.later.filter((b) => b.status === "valid" && b.fields.scope === undefined && b.fields.method !== "tsa" && b.index > start && !e.used.has(b.index));
+  const out = matchStep(s, eligible, qualifies(e));
+  e.outcomes.push(out);
+  const done = out.k === undefined ? Infinity : e.spec.order === "pending" ? out.k : Math.max(out.k, e.prev);
+  const usedBefore = new Set(e.used);
+  recordAssignments(e, s, out);
+  e.steps.push(stepDetail(e, s, out));
+  if (out.k === undefined) {
+    e.firstIncomplete ??= s.step;
+    recordMissing(e, s, out, usedBefore, start);
   }
+  e.prev = done;
+}
 
-  const complete = outcomes.every((o) => o.k !== undefined);
-  let status: DeclarationStatus;
-  if (spec.order === "strict" && violations.length) status = "violated";
-  else if (decl.status === "unresolved" && UNDETERMINED_CODES.has(decl.code ?? "")) {
-    status = "undetermined";
-    causes.add(`the declaring block was not checked (${decl.code})`);
-  } else if (complete) status = "complete";
-  else status = causes.size ? "undetermined" : "pending";
-
-  let next: NextStep | undefined;
-  if (!complete) {
-    const idx = firstIncomplete! - 1;
-    const linesOf = (k: number) => missing.filter((m) => m.step === k + 1).map(stripMissing);
-    const left = (o: StepOutcome) => (o.k !== undefined ? 0 : o.need - o.size);
-    next = {
-      declaredBy: d,
-      step: idx + 1,
-      need: left(outcomes[idx]!),
-      candidates: linesOf(idx),
-      later: spec.steps.slice(idx + 1).map((s, j) => ({ step: s.step, need: left(outcomes[idx + 1 + j]!), lines: linesOf(idx + 1 + j) })),
-    };
+function recordAssignments(e: DeclarationEval, s: RequireStep, out: StepOutcome): void {
+  const { decl, spec } = e;
+  for (const a of out.assigned) {
+    e.satisfied.push({ declaredBy: decl.index, step: s.step, line: a.line.line, index: a.block });
+    e.used.add(a.block);
+    // SPEC 5.8.6: guide does not report a signer whose edges go only to pattern lines
+    if (s.step > 1 && spec.order !== "pending" && a.block < e.prev && !(spec.order === "guide" && !out.namedEdge.has(a.signer))) {
+      e.violations.push({ declaredBy: decl.index, step: s.step, line: a.line.line, index: a.block, method: a.line.method, signer: e.later.find((b) => b.index === a.block)!.fields.signer!, order: spec.order });
+    }
   }
-  return { status, missing, violations, satisfied, next, steps, detail: status === "undetermined" ? [...causes].join("; ") : undefined };
+}
+
+function stepDetail(e: DeclarationEval, s: RequireStep, out: StepOutcome): DeclarationStep {
+  const blockedBy = out.k === undefined && e.firstIncomplete !== undefined && e.spec.order !== "guide" ? e.firstIncomplete : undefined;
+  return {
+    step: s.step,
+    any: s.any,
+    need: out.need,
+    count: out.size,
+    complete: out.k !== undefined,
+    ...(blockedBy ? { blockedBy } : {}),
+    lines: s.lines.map((l) => ({ line: l.line, blocks: out.assigned.filter((a) => a.line === l).map((a) => a.block) })),
+  };
+}
+
+function recordMissing(e: DeclarationEval, s: RequireStep, out: StepOutcome, usedBefore: Set<number>, start: number): void {
+  const assignedSigners = new Set(out.assigned.map((a) => a.signer));
+  const filled = new Set(out.assigned.map((a) => a.line));
+  const blockedBy = e.firstIncomplete !== s.step && e.spec.order !== "guide" ? e.firstIncomplete : undefined;
+  for (const l of s.lines) {
+    if (filled.has(l) && cap(s, l) !== Infinity) continue;
+    const rejected: MissingRequirement["rejected"] = [];
+    for (const b of e.later) {
+      if (assignedSigners.has(idOf(b.fields)) || !targetMatches(l, b.fields)) continue;
+      const reason = rejectReason(e, b, l, usedBefore, start);
+      if (!reason) continue;
+      rejected.push({ index: b.index, reason });
+      if (reason === "roster-unavailable") e.causes.add("a roster cannot be obtained");
+      if (reason === "unresolved" && UNDETERMINED_CODES.has(b.code ?? "")) e.causes.add(b.code === "offline" ? "offline" : "network failure");
+    }
+    e.missing.push({ ...l, need: out.need - out.size, ...(blockedBy ? { blockedBy } : {}), rejected });
+  }
+}
+
+const isComplete = (e: DeclarationEval) => e.outcomes.every((o) => o.k !== undefined);
+
+function declarationStatus(e: DeclarationEval): DeclarationStatus {
+  const { decl, spec } = e;
+  if (spec.order === "strict" && e.violations.length) return "violated";
+  if (decl.status === "unresolved" && UNDETERMINED_CODES.has(decl.code ?? "")) {
+    e.causes.add(`the declaring block was not checked (${decl.code})`);
+    return "undetermined";
+  }
+  if (isComplete(e)) return "complete";
+  return e.causes.size ? "undetermined" : "pending";
+}
+
+function nextStep(e: DeclarationEval): NextStep | undefined {
+  if (isComplete(e)) return undefined;
+  const idx = e.firstIncomplete! - 1;
+  const linesOf = (k: number) => e.missing.filter((m) => m.step === k + 1).map(stripMissing);
+  const left = (o: StepOutcome) => (o.k !== undefined ? 0 : o.need - o.size);
+  return {
+    declaredBy: e.decl.index,
+    step: idx + 1,
+    need: left(e.outcomes[idx]!),
+    candidates: linesOf(idx),
+    later: e.spec.steps.slice(idx + 1).map((s, j) => ({ step: s.step, need: left(e.outcomes[idx + 1 + j]!), lines: linesOf(idx + 1 + j) })),
+  };
 }
 
 const stripMissing = (m: MissingRequirement): Requirement => {

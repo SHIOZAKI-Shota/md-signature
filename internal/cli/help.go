@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"mdsig.dev/internal/i18n"
+	"mdsig.dev/mdsig"
 )
 
 // --- UI language before the command tree is built (CLI_SPEC 7)
@@ -64,7 +65,6 @@ func visitOwnFlags(c *cobra.Command, f func(*pflag.Flag)) {
 	c.LocalFlags().VisitAll(f)
 }
 
-// English stays in the command definitions; other languages replace it from the catalog
 func localizeCommands(root *cobra.Command) {
 	root.InitDefaultHelpCmd()
 	root.InitDefaultCompletionCmd()
@@ -95,7 +95,7 @@ func localizeCommands(root *cobra.Command) {
 			case "version":
 				f.Usage = fmt.Sprintf(i18n.T("flag.version"), c.Name())
 			default:
-				if s, ok := i18n.Help("flag." + key + " --" + f.Name); ok {
+				if s, ok := flagHelp(key, f.Name); ok {
 					f.Usage = s
 				}
 			}
@@ -103,7 +103,13 @@ func localizeCommands(root *cobra.Command) {
 	})
 }
 
-// cobra's default usage template with the headings from the catalog and our own flag table
+func flagHelp(command, name string) (string, bool) {
+	if s, ok := i18n.Help("flag." + command + " --" + name); ok {
+		return s, true
+	}
+	return i18n.Help("flag.--" + name)
+}
+
 func usageTemplate() string {
 	return i18n.T("usage.usage") + `{{if .Runnable}}
   {{.UseLine}}{{end}}{{if .HasAvailableSubCommands}}
@@ -258,8 +264,6 @@ func completeOnce(f func() []string) cobra.CompletionFunc {
 
 var fileFlags = map[string]bool{"key": true, "pgp-key": true, "tsa-root": true, "out": true, "list": true, "with-key": true}
 
-var methods = []string{"git-hosting", "dns", "tofu", "pgp", "directory"}
-
 func addCompletions(root *cobra.Command) {
 	args := map[string]cobra.CompletionFunc{
 		"sign": completeMarkdown(1), "verify": completeMarkdown(0), "inspect": completeMarkdown(1), "revoke": completeMarkdown(1),
@@ -274,7 +278,7 @@ func addCompletions(root *cobra.Command) {
 		"directory trust remove": completeOnce(func() []string { return openDirectoryStore().list }),
 	}
 	values := map[string]cobra.CompletionFunc{
-		"lang": completeWords("en", "ja"), "method": completeWords(methods...), "hash": completeWords("sha256", "sha512"),
+		"lang": completeWords("en", "ja"), "method": completeWords(mdsig.SignerMethods()...), "hash": completeWords("sha256", "sha512"),
 		"role": completeWords("author", "reviewer", "approver", "witness"),
 	}
 	visitCommands(root, func(c *cobra.Command) {

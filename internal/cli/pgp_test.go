@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"mdsig.dev/mdsig"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,7 +80,7 @@ func TestVerifyPgpKeyring(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	o := &verifyOptions{quiet: true, offline: true, pgpKeyring: func(context.Context, string) ([]byte, error) { calls++; return cert, nil }}
+	o := &verifyOptions{networkOptions: networkOptions{offline: true}, quiet: true, pgpKeyring: func(context.Context, string) ([]byte, error) { calls++; return cert, nil }}
 	o.now = examplesOptions(t).now
 	if c := exitCode(runVerify(o, []string{ex("valid-pgp-v6.md")})); c != exitOK || calls != 1 {
 		t.Errorf("keyring: exit %d, calls %d", c, calls)
@@ -101,14 +100,14 @@ func TestSignPgpKeyFile(t *testing.T) {
 	}
 	frank := ex("pgp/frank.sec.asc")
 	t.Setenv("MDSIG_PGP_PASSPHRASE", "wrong")
-	if c := exitCode(runSign(&signOptions{method: "pgp", pgpKey: frank}, doc)); c != exitIO {
+	if c := exitCode(runSign(&signOptions{keyOptions: keyOptions{method: "pgp", pgpKey: frank}}, doc)); c != exitIO {
 		t.Errorf("wrong passphrase: %d", c)
 	}
 	t.Setenv("MDSIG_PGP_PASSPHRASE", "test")
-	if c := exitCode(runSign(&signOptions{method: "pgp", pgpKey: frank, signer: "other@example.org"}, doc)); c != exitUsage {
+	if c := exitCode(runSign(&signOptions{keyOptions: keyOptions{method: "pgp", pgpKey: frank, signer: "other@example.org"}}, doc)); c != exitUsage {
 		t.Errorf("foreign email: %d", c)
 	}
-	if err := runSign(&signOptions{method: "pgp", pgpKey: frank, role: "author"}, doc); err != nil {
+	if err := runSign(&signOptions{keyOptions: keyOptions{method: "pgp", pgpKey: frank}, role: "author"}, doc); err != nil {
 		t.Fatal(err, errb.String())
 	}
 	if !strings.Contains(errb.String(), "gpg --quick-gen-key") {
@@ -121,21 +120,21 @@ func TestSignPgpKeyFile(t *testing.T) {
 		}
 	}
 	cert, _ := os.ReadFile(ex("pgp/frank.pub.asc"))
-	o := &verifyOptions{quiet: true, offline: true, pgpKeyring: func(context.Context, string) ([]byte, error) { return cert, nil }}
+	o := &verifyOptions{networkOptions: networkOptions{offline: true}, quiet: true, pgpKeyring: func(context.Context, string) ([]byte, error) { return cert, nil }}
 	if c := exitCode(runVerify(o, []string{doc})); c != exitOK {
 		t.Errorf("verify: %d", c)
 	}
 
 	for _, bad := range []*signOptions{
-		{method: "tofu", signer: "x", localUser: "a"},
-		{method: "pgp", pgpKey: frank, localUser: "a"},
-		{method: "pgp", pgpKey: frank, keyPath: "k"},
+		{keyOptions: keyOptions{method: "tofu", signer: "x", localUser: "a"}},
+		{keyOptions: keyOptions{method: "pgp", pgpKey: frank, localUser: "a"}},
+		{keyOptions: keyOptions{method: "pgp", pgpKey: frank, keyPath: "k"}},
 	} {
 		if c := exitCode(runSign(bad, doc)); c != exitUsage {
 			t.Errorf("%+v: %d", bad, c)
 		}
 	}
-	if c := exitCode(runSign(&signOptions{method: "pgp", pgpKey: filepath.Join(dir, "none.asc")}, doc)); c != exitIO {
+	if c := exitCode(runSign(&signOptions{keyOptions: keyOptions{method: "pgp", pgpKey: filepath.Join(dir, "none.asc")}}, doc)); c != exitIO {
 		t.Errorf("missing key file: %d", c)
 	}
 }
@@ -147,7 +146,7 @@ func TestSignPgpWithoutGpg(t *testing.T) {
 	t.Cleanup(func() { gpgProgram = old })
 	doc := filepath.Join(t.TempDir(), "doc.md")
 	_ = os.WriteFile(doc, []byte("# Doc\n"), 0o644)
-	if c := exitCode(runSign(&signOptions{method: "pgp", signer: "a@example.org"}, doc)); c != exitUsage {
+	if c := exitCode(runSign(&signOptions{keyOptions: keyOptions{method: "pgp", signer: "a@example.org"}}, doc)); c != exitUsage {
 		t.Errorf("no gpg: %d", c)
 	}
 	if gpgKeyring() != nil {
@@ -225,7 +224,7 @@ func TestRevokePgp(t *testing.T) {
 		return string(b)
 	}
 
-	if err := runRevoke(&revokeOptions{list: p("rev.md"), method: "pgp", pgpKey: dave}, p("doc.md")); err != nil {
+	if err := runRevoke(&revokeOptions{keyOptions: keyOptions{method: "pgp", pgpKey: dave}, list: p("rev.md")}, p("doc.md")); err != nil {
 		t.Fatal(err)
 	}
 	list := readList()
@@ -236,23 +235,7 @@ func TestRevokePgp(t *testing.T) {
 		t.Errorf("revoked doc: %d", c)
 	}
 
-	if c := exitCode(runRevoke(&revokeOptions{list: p("rev3.md"), method: "tofu", signer: "x", pgpKey: dave}, p("doc.md"))); c != exitUsage {
+	if c := exitCode(runRevoke(&revokeOptions{keyOptions: keyOptions{method: "tofu", signer: "x", pgpKey: dave}, list: p("rev3.md")}, p("doc.md"))); c != exitUsage {
 		t.Errorf("--pgp-key with tofu: %d", c)
-	}
-}
-
-func TestPgpSigAlgo(t *testing.T) {
-	for file, want := range map[string]int{"valid-pgp-gpg.md": 1, "pgp-revoked-malleated.md": 22, "pgp-v6-no-direct-key.md": 27} {
-		b, err := os.ReadFile(ex(file))
-		if err != nil {
-			t.Fatal(err)
-		}
-		chain := mdsig.ParseDocument(string(b)).Chain
-		if got := pgpSigAlgo(chain[0].Fields["sig"]); got != want {
-			t.Errorf("%s: %d, want %d", file, got, want)
-		}
-	}
-	if got := pgpSigAlgo("not base64"); got != 0 {
-		t.Errorf("garbage: %d", got)
 	}
 }

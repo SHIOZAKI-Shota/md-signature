@@ -99,7 +99,7 @@ func newDirectoryCmd() *cobra.Command {
 	}
 	register.Flags().StringVar(&email, "email", "", "the email address to publish the key for (required)")
 	register.Flags().StringVar(&directory, "directory", "", "key directory to register with (default: the one the address's domain names in _mdsig, otherwise "+mdsig.DefaultKeyDirectories()[0]+")")
-	register.Flags().StringVarP(&keyPath, "key", "k", "", "OpenSSH Ed25519 private key file (default: ssh-agent, then ~/.ssh/id_ed25519)")
+	register.Flags().StringVarP(&keyPath, "key", "k", "", keyFileUsage)
 	register.Flags().StringVar(&label, "label", "", "a name for the key, sent to the directory (whether it is shown depends on the directory)")
 	var removeEmail, removeDirectory, removeKey, removeWith string
 	remove := &cobra.Command{
@@ -181,7 +181,7 @@ func runRegister(email, directory, keyPath, label string) error {
 	if err != nil {
 		return err
 	}
-	signer, err := discoverSigner(ctx, &signOptions{keyPath: keyPath})
+	signer, err := discoverSigner(ctx, &signOptions{keyOptions: keyOptions{keyPath: keyPath}})
 	if err != nil {
 		return err
 	}
@@ -220,7 +220,7 @@ func runRemoveWithKey(email, directory, keyPath string) error {
 	if err != nil {
 		return err
 	}
-	signer, err := discoverSigner(ctx, &signOptions{keyPath: keyPath})
+	signer, err := discoverSigner(ctx, &signOptions{keyOptions: keyOptions{keyPath: keyPath}})
 	if err != nil {
 		return err
 	}

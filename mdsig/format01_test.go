@@ -261,7 +261,7 @@ func TestRequireParsing(t *testing.T) {
 		"tofu:bob user_verified":                       "needs pubkey=",
 		"dns:a.example pubkey=ed25519:AAAA":            "only allowed on tofu",
 		"tofu:bob pubkey=ed25519:AAAA":                 "pubkey=",
-		"dns:a.example role=Approver":                  "role must match",
+		"dns:a.example role=Approver":                  "role must be one word",
 		"dns:a.example\nstep\n  dns:b.example":         `before the first "step"`,
 		"step\nstep\n  dns:a.example":                  "step 1 has no requirement",
 		"step any=3\n  dns:a.example\n  dns:b.example": "any=3 of 2",

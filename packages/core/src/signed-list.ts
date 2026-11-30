@@ -5,13 +5,13 @@ import { linesWithFence } from "./parser.ts";
 import { fetchResource } from "./resources.ts";
 import { ResolutionError, dohTxt, type ResolveOptions } from "./resolvers.ts";
 import { parseDnsTags } from "./directory.ts";
+import { MAX_SIGNED_LIST_BYTES } from "./registry.ts";
 
 // --- Signed lists (SPEC 5.10): one ```mdsig-list fence in the body of a signed document
 
 export type SignedListType = "revocation" | "members";
 
 export const SIGNED_LIST_INFO = "mdsig-list";
-export const MAX_SIGNED_LIST_BYTES = 10 * 1024 * 1024;
 
 const ENTRY_RE: Record<SignedListType, RegExp> = {
   revocation: /^revoked: sha256:([0-9a-f]{64})$/,

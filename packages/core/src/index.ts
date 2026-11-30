@@ -17,6 +17,8 @@ export * from "./messages.ts";
 export * from "./webauthn.ts";
 export * from "./sign.ts";
 export * from "./handoff.ts";
+export * from "./methods.ts";
+export { MAX_CHAIN_BLOCKS, MAX_DECODED_BYTES, MAX_REQUIRE_LINES, MAX_REQUIRE_STEPS, MAX_RESOURCE_BYTES, MAX_ROSTERS, MAX_ROSTER_QUERIES, MAX_SIGNED_LIST_BYTES } from "./registry.ts";
 export * from "./verify.ts";
 export * from "./verdict.ts";
 export * from "./input.ts";

@@ -10,10 +10,14 @@
 
 - `mdsig completion bash|zsh|fish|powershell`：シェルの Tab 補完のスクリプトを出力します。コマンドとフラグのほか、`--method` などの値、Markdown ファイル、`known remove` の保存済みの署名者を補完します。リリースのアーカイブには bash、zsh、fish の補完スクリプトを同梱します。
 - `--help` と `help` を日本語に対応しました。コマンドとフラグの説明、既定値、使用方法の誤りのメッセージ、ファイルが存在しない場合などのメッセージも UI 言語で表示し、主なコマンドに使用例を追加しました。
-- `mdsig sign -m pgp` で RSA 鍵を使用した場合、Ed25519 鍵のほうが署名が短くなる旨のヒントを表示します。SPEC 6.2 節に鍵の種類と `sig` の長さについての記述を追加しました（参考情報で、検証の規則は変わりません）。
+- `mdsig sign -m pgp` で RSA 鍵を使用した場合、Ed25519 鍵のほうが署名が短くなる旨のヒントを表示します。署名パケットの公開鍵アルゴリズムは、Go の `SignResult.PGPAlgorithm` で取得できます。
+- 方式ごとの性質の一覧：TS の `KNOWN_METHODS`・`SIGNER_METHODS`・`KEY_SNAPSHOT_METHODS`・`USER_VERIFIED_METHODS`（`REQUIRE_METHODS` と `HANDOFF_METHODS` は従来どおり）、Go の `SignerMethods`。role の検査として TS の `ROLE_RULE`、Go の `CheckRole` を追加しました。SPEC 6.2 節に鍵の種類と `sig` の長さについての記述を追加しました（参考情報で、検証の規則は変わりません）。
 
 ### 変更
 
+- 方式・アルゴリズム・ハッシュ・上限値の定義を `mdsig/registry.json` に集約し、TS（`src/registry.ts`）と Go（`mdsig/registry_gen.go`）の定義を `npm run build:registry` で生成するようにしました。両方のテストが、生成物の更新漏れを検出します。値は変わりません。
+- role の規則に違反した場合のメッセージを `role must be one word: [a-z0-9][a-z0-9._-]*` に統一しました（require の行では `require line N: ` が、署名時には `, got "…"` が付きます）。
+- 検証（`verifyBlock`）、require の解析と評価、署名の準備、CLI の `sign` と `revoke` を、TS と Go で同じ段階に分割しました。動作は変わりません。CLI の `verify`、`render`、`serve` と `sign`、`revoke` に共通するフラグの説明を統一しました。
 - Web サイトを別のリポジトリに移しました。読むページ（トップ、ドキュメント、導入）は引き続き https://mdsig.dev/ で、デモ、エディタ、鍵ディレクトリ、署名ページは https://keys.mdsig.dev/ で配信します。旧 URL（`mdsig.dev/playground/` など）は新しい URL へ転送します。パスキーの RP ID は `keys.mdsig.dev` になるため、旧デモ（`mdsig.dev`）で作成したパスキーは新しいページでは使用できません。作成済みの署名は引き続き検証できます。
 - `packages/core` の `npm run build:docs` と `docs/tsa-roots.json` の生成を削除しました。
 

@@ -5,9 +5,10 @@ import { es256Spki } from "./webauthn.ts";
 import { describeAttempts, lookupPgpKey } from "./pgp-verify.ts";
 import { fetchResource } from "./resources.ts";
 import { DEFAULT_KEY_DIRECTORIES, directoriesFromRecords, directoryKeyUrl, isKeyDirectoryUrl, parseDirectoryResponse } from "./directory.ts";
+import { ALGORITHM_KEY_TYPES } from "./registry.ts";
 
 export function keyTypeFor(alg: string): string | undefined {
-  return ({ ed25519: "ed25519", "webauthn-es256": "es256", openpgp: "openpgp" } as Record<string, string>)[alg];
+  return ALGORITHM_KEY_TYPES[alg];
 }
 
 export function decodePublicKey(keyType: string, b: Uint8Array): Uint8Array {

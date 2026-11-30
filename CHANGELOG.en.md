@@ -10,10 +10,14 @@ Releases of the `mdsig` CLI, the Go library `mdsig.dev/mdsig`, and `@mdsig/core`
 
 - `mdsig completion bash|zsh|fish|powershell` prints a Tab completion script for the shell. Besides commands and flags, it completes values such as `--method`, Markdown files, and the stored signers of `known remove`. The release archives include the scripts for bash, zsh, and fish.
 - `--help` and `help` are available in Japanese. The descriptions of commands and flags, default values, usage error messages, and messages such as a missing file are printed in the UI language, and the main commands have examples.
-- `mdsig sign -m pgp` with an RSA key prints a hint that an Ed25519 key gives a shorter signature. SPEC 6.2 gained a note on key types and the length of `sig` (informative; the verification rules do not change).
+- `mdsig sign -m pgp` with an RSA key prints a hint that an Ed25519 key gives a shorter signature. The public-key algorithm of the signature packet is available as `SignResult.PGPAlgorithm` in Go.
+- Method lists: `KNOWN_METHODS`, `SIGNER_METHODS`, `KEY_SNAPSHOT_METHODS`, and `USER_VERIFIED_METHODS` in TS (`REQUIRE_METHODS` and `HANDOFF_METHODS` as before), and `SignerMethods` in Go. Role checks: `ROLE_RULE` in TS and `CheckRole` in Go. SPEC 6.2 gained a note on key types and the length of `sig` (informative; the verification rules do not change).
 
 ### Changed
 
+- The definitions of methods, algorithms, hashes, and limits live in `mdsig/registry.json`; `npm run build:registry` generates the TS (`src/registry.ts`) and Go (`mdsig/registry_gen.go`) definitions from it, and both test suites catch a stale file. No value changes.
+- A role that breaks the rule now gives one message, `role must be one word: [a-z0-9][a-z0-9._-]*` (prefixed with `require line N: ` in require values, followed by `, got "…"` when signing).
+- Block verification (`verifyBlock`), require parsing and evaluation, signature preparation, and the CLI `sign` and `revoke` commands are split into the same steps in TS and Go. Behavior does not change. The flags that `verify`, `render`, and `serve`, or `sign` and `revoke`, share have one description.
 - The website moved to a separate repository. The pages to read (top, documentation, getting started) stay at https://mdsig.dev/; the playground, the editor, the key directory, and the signing page are served from https://keys.mdsig.dev/. Old URLs such as `mdsig.dev/playground/` redirect to the new ones. The passkey RP ID becomes `keys.mdsig.dev`, so passkeys made on the old playground (`mdsig.dev`) do not work on the new pages. Existing signatures stay verifiable.
 - Removed `npm run build:docs` and the generation of `docs/tsa-roots.json` from `packages/core`.
 

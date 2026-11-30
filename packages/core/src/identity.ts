@@ -44,6 +44,8 @@ export function isRpId(s: string): boolean {
 
 export const ROLE_RE = /^[a-z0-9][a-z0-9._-]*$/;
 
+export const ROLE_RULE = "role must be one word: [a-z0-9][a-z0-9._-]*";
+
 export function checkSignerId(method: string, signer: string): string | null {
   if (signer.includes("*")) return `signer must not contain "*"`;
   switch (method) {

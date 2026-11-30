@@ -22,11 +22,9 @@ import (
 const defaultListen = "127.0.0.1:8787"
 
 type serveOptions struct {
-	listen                                string
-	allowOrigins, tsaRoots                []string
-	offline, fetchResources, noRevocation bool
-	keyserver                             string
-	keyDirectories                        []string
+	networkOptions
+	listen       string
+	allowOrigins []string
 
 	// tests: receives the bound address, and a context that stops the server
 	ready func(addr string)
@@ -46,12 +44,7 @@ func newServeCmd() *cobra.Command {
 	f := c.Flags()
 	f.StringVar(&o.listen, "listen", defaultListen, "address to listen on (host:port)")
 	f.StringArrayVar(&o.allowOrigins, "allow-origin", nil, "web origin that may call the API from a browser, for example https://example.org (repeatable)")
-	f.BoolVar(&o.offline, "offline", false, "do not use the network")
-	f.BoolVar(&o.fetchResources, "fetch-resources", false, "fetch https:// resources and check their hashes")
-	f.BoolVar(&o.noRevocation, "no-revocation", false, "do not fetch revocation lists")
-	f.StringVar(&o.keyserver, "keyserver", "", "pgp only: https:// keyserver to look keys up on (default "+mdsig.DefaultKeyserver+")")
-	f.StringArrayVar(&o.keyDirectories, "key-directory", nil, "directory only: also trust this https:// key directory (repeatable; see mdsig directory trust)")
-	f.StringArrayVar(&o.tsaRoots, "tsa-root", nil, "also trust this root certificate when checking a timestamp token (PEM or DER file; repeatable)")
+	o.networkOptions.addFlags(f)
 	return c
 }
 
@@ -61,14 +54,7 @@ func validOrigin(s string) bool {
 }
 
 func runServe(o *serveOptions) error {
-	tsaRoots, err := mdsig.LoadTSARoots(o.tsaRoots)
-	if err != nil {
-		return exitf(exitUsage, "%s", i18n.T("tsa.bad_root", err))
-	}
-	if o.keyserver != "" && !mdsig.IsValidRevocationURL(o.keyserver) {
-		return exitf(exitUsage, "%s", i18n.T("verify.bad_keyserver", o.keyserver))
-	}
-	keyDirs, err := trustedDirectories(o.keyDirectories)
+	tsaRoots, keyDirs, err := o.load()
 	if err != nil {
 		return err
 	}

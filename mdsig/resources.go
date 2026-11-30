@@ -174,11 +174,6 @@ func formatResources(items []ResourceItem) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-const MaxResourceBytes = 50 * 1024 * 1024
-
-// SPEC 5.10: signed lists (revocation lists, rosters)
-const maxSignedListBytes = 10 * 1024 * 1024
-
 type httpStatusError struct{ Status int }
 
 func (e *httpStatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Status) }

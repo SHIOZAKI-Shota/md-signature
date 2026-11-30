@@ -1,14 +1,15 @@
 import { LIST_KEYS, SPEC_VERSION, TS_RE, isValidTimestamp, normalizeNewlines, normalizedBytes, nowTs, serializeBlock, signedPayload, validateValue } from "./canonical.ts";
 import { digest, ed25519Verify, sha256, sshFingerprint, type HashAlg, type Signer } from "./crypto.ts";
 import { toBase64, toHex, utf8 } from "./encoding.ts";
-import { parseDocument } from "./parser.ts";
+import { KEY_SNAPSHOT_METHODS } from "./methods.ts";
+import { parseDocument, type ParsedDocument } from "./parser.ts";
 import { DEFAULT_TSA_URL, requestTimestampOver, type TsaRootInput } from "./tsa.ts";
 import { scopedHashInput } from "./scope.ts";
 import { formatResources } from "./resources.ts";
 import { formatRequirement, parseRequire, targetMatches, type RequirementAttributes } from "./agreement.ts";
 import { assertionUserVerified, checkWebAuthnData, verifyWebAuthnSignature, type WebAuthnAssertion, type WebAuthnSigner } from "./webauthn.ts";
 import type { PgpSigner } from "./pgp-secret.ts";
-import { ROLE_RE, canonicalSignerInput, checkDisplayName, nicknameEnforce, checkSignerId, isSelector } from "./identity.ts";
+import { ROLE_RE, ROLE_RULE, canonicalSignerInput, checkDisplayName, nicknameEnforce, checkSignerId, isSelector } from "./identity.ts";
 
 export type Method = "dns" | "git-hosting" | "tofu" | "pgp" | "directory";
 
@@ -154,10 +155,27 @@ function wantsUserVerification(chain: ReturnType<typeof parseDocument>["chain"],
   return false;
 }
 
-async function prepare(text: string, o: Omit<SignOptions, "signer"> & { signer: SigningKey }): Promise<Prepared> {
+// same steps as PrepareSignature in sign.go
+async function prepare(text: string, o: PrepareOptions): Promise<Prepared> {
+  const doc = checkSignable(text, o.force);
+  const ts = checkSignOptions(o);
+  const fields = await keyFields(o);
+  await addStatementFields(fields, o, ts);
+  await addHashField(fields, text);
+  for (const [k, v] of Object.entries(fields)) {
+    const e = validateValue(v, LIST_KEYS.has(k));
+    if (e) throw new SignError(`${k}: ${e}`);
+  }
+  const userVerification = o.userVerification ?? (o.signer.alg === "webauthn-es256" && wantsUserVerification(doc.chain, o.method, fields.signer!) ? "required" : "preferred");
+  const payload = signedPayload(fields);
+  return { fields, payload, challenge: await sha256(payload), previous: doc.chain.length, userVerification };
+}
+
+// SPEC 7: the chain must end the file and be well formed before a block is appended to it
+function checkSignable(text: string, force: boolean | undefined): ParsedDocument {
   assertUtf8(text);
   const doc = parseDocument(text);
-  if (doc.chain.length === 0 && doc.strayMarker && !o.force) {
+  if (doc.chain.length === 0 && doc.strayMarker && !force) {
     throw new SignError(
       `line ${doc.strayMarkerLine}: found an md-signature block that is followed by unsigned content. ` +
         "Co-signing would endorse text the earlier signer never signed. Use force to sign the whole file as a new document.",
@@ -166,14 +184,20 @@ async function prepare(text: string, o: Omit<SignOptions, "signer"> & { signer: 
   // SPEC 5.5: every appended block would render as code
   if (doc.unclosedFence) throw new SignError("the body ends inside an open code fence; close the fence before signing, or every signature block would be shown as code");
   const malformed = doc.chain.find((b) => b.errors.length);
-  if (malformed && !o.force) throw new SignError(`existing signature #${malformed.index} is malformed: ${malformed.errors.join("; ")}`);
+  if (malformed && !force) throw new SignError(`existing signature #${malformed.index} is malformed: ${malformed.errors.join("; ")}`);
+  return doc;
+}
 
+function checkSignOptions(o: PrepareOptions): string {
   const ts = o.ts ?? nowTs();
   if (!TS_RE.test(ts)) throw new SignError(`ts must be YYYY-MM-DDTHH:MM:SSZ, got "${ts}"`);
   if (o.expires !== undefined && !isValidTimestamp(o.expires)) throw new SignError(`expires must be YYYY-MM-DDTHH:MM:SSZ, got "${o.expires}"`);
   if (o.revocationUrl !== undefined && !/^https:\/\/\S+$/.test(o.revocationUrl)) throw new SignError("revocation URL must be https://");
   for (const k of Object.keys(o.extra ?? {})) if (!k.startsWith("x_")) throw new SignError(`extra field "${k}" must start with "x_"`);
+  return ts;
+}
 
+async function keyFields(o: PrepareOptions): Promise<Record<string, string>> {
   const isWebAuthn = o.signer.alg === "webauthn-es256";
   const isPgp = o.signer.alg === "openpgp";
   if (isPgp !== (o.method === "pgp")) throw new SignError(isPgp ? "an OpenPGP key can only sign with method pgp" : "method pgp needs an OpenPGP key");
@@ -181,7 +205,7 @@ async function prepare(text: string, o: Omit<SignOptions, "signer"> & { signer: 
   const signerId = canonicalSignerInput(o.method, o.signerId);
   const se = checkSignerId(o.method, signerId);
   if (se) throw new SignError(`${se}, got "${o.signerId}"`);
-  const fields: Record<string, string> = { v: SPEC_VERSION, method: o.method, signer: signerId };
+  const fields: Record<string, string> = { v: SPEC_VERSION, method: o.method, signer: signerId, alg: o.signer.alg };
   if (o.selector !== undefined) {
     if (o.method !== "dns") throw new SignError("selector is only used with method dns");
     if (!isSelector(o.selector)) throw new SignError(`selector must be lower-case LDH labels and must not start with "_", got "${o.selector}"`);
@@ -190,7 +214,7 @@ async function prepare(text: string, o: Omit<SignOptions, "signer"> & { signer: 
   if (o.method === "git-hosting" && o.keyFp !== false) fields.key_fp = o.keyFp ?? (await sshFingerprint((o.signer as { publicKey: Uint8Array }).publicKey));
   // SPEC 4.7: directory blocks should carry a snapshot, so it is on unless turned off
   const embedKey = o.embedKey ?? o.method === "directory";
-  if (embedKey && o.method !== "dns" && o.method !== "git-hosting" && o.method !== "directory") throw new SignError(`embedKey works with dns, git-hosting, and directory, not ${o.method}`);
+  if (embedKey && !KEY_SNAPSHOT_METHODS.has(o.method)) throw new SignError(`embedKey works with dns, git-hosting, and directory, not ${o.method}`);
   if (o.method === "tofu" || embedKey) fields.pubkey = `${isWebAuthn ? "es256" : "ed25519"}:${toBase64((o.signer as { publicKey: Uint8Array }).publicKey)}`;
   if (isPgp) {
     const pgp = o.signer as { fpr: string; emails: string[] };
@@ -198,6 +222,10 @@ async function prepare(text: string, o: Omit<SignOptions, "signer"> & { signer: 
     fields.fpr = pgp.fpr;
   }
   if (isWebAuthn) fields.rp_id = (o.signer as { rpId: string }).rpId;
+  return fields;
+}
+
+async function addStatementFields(fields: Record<string, string>, o: PrepareOptions, ts: string): Promise<void> {
   Object.assign(fields, o.extra ?? {});
   if (o.displayName !== undefined) {
     // SPEC 3.3: generators apply the Nickname enforcement rules to the input
@@ -207,7 +235,7 @@ async function prepare(text: string, o: Omit<SignOptions, "signer"> & { signer: 
     fields.display_name = name;
   }
   if (o.role) {
-    if (!ROLE_RE.test(o.role)) throw new SignError(`role must be one word ([a-z0-9][a-z0-9._-]*), got "${o.role}"`);
+    if (!ROLE_RE.test(o.role)) throw new SignError(`${ROLE_RULE}, got "${o.role}"`);
     fields.role = o.role;
   }
   if (o.reason) fields.reason = o.reason;
@@ -228,24 +256,16 @@ async function prepare(text: string, o: Omit<SignOptions, "signer"> & { signer: 
     }
   }
   if (o.revocationUrl) fields.revocation_url = o.revocationUrl;
-  fields.alg = o.signer.alg;
+}
 
-  if (fields.scope) {
-    const sc = scopedHashInput(normalizeNewlines(text), fields.scope);
-    if (!sc.ok) throw new SignError(sc.message);
-    fields.hash = "sha256:" + toHex(await sha256(utf8(sc.input)));
-  } else {
+async function addHashField(fields: Record<string, string>, text: string): Promise<void> {
+  if (!fields.scope) {
     fields.hash = "sha256:" + toHex(await sha256(normalizedBytes(text)));
+    return;
   }
-
-  for (const [k, v] of Object.entries(fields)) {
-    const e = validateValue(v, LIST_KEYS.has(k));
-    if (e) throw new SignError(`${k}: ${e}`);
-  }
-
-  const userVerification = o.userVerification ?? (isWebAuthn && wantsUserVerification(doc.chain, o.method, signerId) ? "required" : "preferred");
-  const payload = signedPayload(fields);
-  return { fields, payload, challenge: await sha256(payload), previous: doc.chain.length, userVerification };
+  const sc = scopedHashInput(normalizeNewlines(text), fields.scope);
+  if (!sc.ok) throw new SignError(sc.message);
+  fields.hash = "sha256:" + toHex(await sha256(utf8(sc.input)));
 }
 
 function appendBlock(text: string, previous: number, fields: Record<string, string>): SignResult {

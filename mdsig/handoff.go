@@ -16,8 +16,6 @@ import (
 
 const HandoffVersion = "1"
 
-var handoffMethods = map[string]bool{"tofu": true, "dns": true, "directory": true}
-
 type HandoffError struct {
 	Code string // cancelled, invalid-request, unsupported, or bad-response
 	Msg  string

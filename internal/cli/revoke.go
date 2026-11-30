@@ -18,10 +18,9 @@ import (
 )
 
 type revokeOptions struct {
-	list                              string
-	method, signer, keyPath, selector string
-	localUser, pgpKey                 string
-	index                             int
+	keyOptions
+	list  string
+	index int
 }
 
 func newRevokeCmd() *cobra.Command {
@@ -40,12 +39,7 @@ same method and signer. Publish the list at the revocation_url your signatures c
 	}
 	f := c.Flags()
 	f.StringVar(&o.list, "list", "", "the revocation list file (created if it does not exist; required)")
-	f.StringVarP(&o.method, "method", "m", "git-hosting", "git-hosting, dns, tofu, pgp, or directory")
-	f.StringVarP(&o.signer, "signer", "s", "", "signer ID whose signatures are revoked (required; pgp: defaults to the key's email)")
-	f.StringVarP(&o.keyPath, "key", "k", "", "OpenSSH Ed25519 private key file (default: ssh-agent, then ~/.ssh/id_ed25519)")
-	f.StringVar(&o.selector, "selector", "", "dns only: DNS selector")
-	f.StringVarP(&o.localUser, "local-user", "u", "", "pgp only: key for gpg to sign the list with (fingerprint or user ID; default: gpg's default key)")
-	f.StringVar(&o.pgpKey, "pgp-key", "", "pgp only: ASCII-armored OpenPGP secret key file to sign the list with directly instead of gpg")
+	o.keyOptions.addFlags(f, "signer ID whose signatures are revoked (required; pgp: defaults to the key's email)")
 	f.IntVar(&o.index, "index", 0, "revoke only signature #n of <file> (default: every signature by the signer)")
 	_ = c.MarkFlagRequired("list")
 	return c
@@ -66,31 +60,13 @@ func readTextFile(path string) (text string, ok bool, err error) {
 }
 
 func runRevoke(o *revokeOptions, file string) error {
-	switch o.method {
-	case "git-hosting", "dns", "tofu", "pgp", "directory":
-	default:
-		return exitf(exitUsage, "%s", i18n.T("sign.bad_method", o.method))
-	}
-	isPgp := o.method == "pgp"
-	if o.signer == "" && !isPgp {
-		return exitf(exitUsage, "%s", i18n.T("sign.signer_required"))
-	}
-	so := &signOptions{method: o.method, signer: o.signer, keyPath: o.keyPath, selector: o.selector, localUser: o.localUser, pgpKey: o.pgpKey}
-	if err := checkPgpFlags(so); err != nil {
+	if err := o.keyOptions.check(); err != nil {
 		return err
 	}
+	isPgp := o.method == "pgp"
+	so := &signOptions{keyOptions: o.keyOptions}
 	if o.list == "" {
 		return exitf(exitUsage, "%s", i18n.T("revoke.list_required"))
-	}
-	if o.selector != "" && o.method != "dns" {
-		return exitf(exitUsage, "%s", i18n.T("sign.selector_dns_only"))
-	}
-	for k, v := range map[string]string{"signer": o.signer, "selector": o.selector} {
-		if v != "" {
-			if e := mdsig.ValidateValue(v); e != "" {
-				return exitf(exitUsage, "%s: %s", k, e)
-			}
-		}
 	}
 
 	text, ok, err := readTextFile(file)
@@ -122,126 +98,127 @@ func runRevoke(o *revokeOptions, file string) error {
 		return exitf(exitUsage, "%s", i18n.T("revoke.bad_index", o.index, len(doc.Chain)))
 	}
 
-	var ids, urls []string
-	var indexes []string
-	var keyHints []map[string]string
+	rv, err := selectRevoked(o, doc, file)
+	if err != nil {
+		return err
+	}
+	if rv.list, rv.added, err = revocationListBody(o, rv.ids); err != nil {
+		return err
+	}
+	if isPgp {
+		return signPgpRevocation(o, so, pgpKey, rv)
+	}
+	return signKeyRevocation(ctx, o, so, rv)
+}
+
+type revocation struct {
+	file         string
+	ids, indexes []string
+	urls         []string            // the revocation_url values the signatures name
+	keyHints     []map[string]string // the fields of the revoked blocks
+	list         string
+	added        int
+}
+
+func selectRevoked(o *revokeOptions, doc *mdsig.ParsedDocument, file string) (*revocation, error) {
+	rv := &revocation{file: file}
 	seenURL := map[string]bool{}
 	for _, b := range doc.Chain {
 		if o.index != 0 && b.Index != o.index {
 			continue
 		}
-		mine := b.Fields["method"] == o.method && b.Fields["signer"] == o.signer
-		if !mine {
+		if b.Fields["method"] != o.method || b.Fields["signer"] != o.signer {
 			if o.index != 0 {
-				return exitf(exitUsage, "%s", i18n.T("revoke.not_yours", o.index, safeText(b.Fields["method"]), safeText(b.Fields["signer"])))
+				return nil, exitf(exitUsage, "%s", i18n.T("revoke.not_yours", o.index, safeText(b.Fields["method"]), safeText(b.Fields["signer"])))
 			}
 			continue
 		}
-		ids = append(ids, mdsig.RevocationID(b.Fields))
-		indexes = append(indexes, fmt.Sprintf("#%d", b.Index))
-		keyHints = append(keyHints, b.Fields)
+		rv.ids = append(rv.ids, mdsig.RevocationID(b.Fields))
+		rv.indexes = append(rv.indexes, fmt.Sprintf("#%d", b.Index))
+		rv.keyHints = append(rv.keyHints, b.Fields)
 		if u := b.Fields["revocation_url"]; u != "" && !seenURL[u] {
 			seenURL[u] = true
-			urls = append(urls, u)
+			rv.urls = append(rv.urls, u)
 		}
 	}
-	if len(ids) == 0 {
-		return exitf(exitFail, "%s", i18n.T("revoke.none", safeText(file), o.method, safeText(o.signer)))
+	if len(rv.ids) == 0 {
+		return nil, exitf(exitFail, "%s", i18n.T("revoke.none", safeText(file), o.method, safeText(o.signer)))
 	}
+	return rv, nil
+}
 
+// SPEC 5.10: entries live in the list's mdsig-list fence; a list that does not follow the format is left alone
+func revocationListBody(o *revokeOptions, ids []string) (string, int, error) {
 	listText, exists, err := readTextFile(o.list)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	var body string
 	if exists {
 		body = mdsig.ParseDocument(listText).Body
 	}
-	// SPEC 5.10: entries live in the list's mdsig-list fence; a list that does not follow the format is left alone
 	body, added, err := mdsig.AddToRevocationList(body, "# Revoked md-signature signatures: "+o.signer, ids)
 	if err != nil {
-		return exitf(exitFail, "%s: %v", safeText(o.list), err)
+		return "", 0, exitf(exitFail, "%s: %s", safeText(o.list), localize(err.Error()))
 	}
-	body = strings.TrimRight(body, "\n \t") + "\n"
+	return strings.TrimRight(body, "\n \t") + "\n", added, nil
+}
 
-	if isPgp {
-		return signPgpRevocation(o, so, pgpKey, file, body, keyHints, indexes, urls, added)
-	}
+func signKeyRevocation(ctx context.Context, o *revokeOptions, so *signOptions, rv *revocation) error {
 	signer, err := discoverSigner(ctx, so)
 	if err != nil {
 		return err
 	}
 	pub := signer.PublicKey()
 	// SPEC 5.9: tofu lists are trusted only with the same pubkey, the other methods by method + signer
-	for _, f := range keyHints {
+	for _, f := range rv.keyHints {
 		if o.method == "tofu" && f["pubkey"] != "ed25519:"+base64.StdEncoding.EncodeToString(pub) {
 			return exitf(exitUsage, "%s", i18n.T("revoke.tofu_key_mismatch", safeText(f["pubkey"])))
 		}
 	}
-	for _, f := range keyHints {
+	for _, f := range rv.keyHints {
 		if o.method == "git-hosting" && f["key_fp"] != "" && f["key_fp"] != mdsig.SSHFingerprint(pub) {
 			fmt.Fprintln(stderr, "mdsig: "+i18n.T("revoke.key_mismatch", safeText(f["key_fp"])))
 			break
 		}
 	}
-
 	// SPEC 5.9: a revocation list must not carry its own revocation_url
-	res, err := mdsig.SignDocument(ctx, body, mdsig.SignOptions{Signer: signer, Method: o.method, SignerID: o.signer, Selector: o.selector})
+	res, err := mdsig.SignDocument(ctx, rv.list, mdsig.SignOptions{Signer: signer, Method: o.method, SignerID: o.signer, Selector: o.selector})
 	if err != nil {
-		var ve *mdsig.ValueError
-		var se *mdsig.SignError
-		switch {
-		case errors.As(err, &ve):
-			return exitf(exitUsage, "%s", localize(ve.Msg))
-		case errors.As(err, &se):
-			return exitf(exitFail, "%s", localize(se.Msg))
-		default:
-			return exitf(exitFail, "%v", err)
-		}
+		return signErr(err, exitFail)
 	}
-	return finishRevoke(o, file, res.Text, indexes, urls, added)
+	return finishRevoke(o, rv, res.Text)
 }
 
-func signPgpRevocation(o *revokeOptions, so *signOptions, key *pgpKeyChoice, file, body string, keyHints []map[string]string, indexes, urls []string, added int) error {
-	for _, f := range keyHints {
+func signPgpRevocation(o *revokeOptions, so *signOptions, key *pgpKeyChoice, rv *revocation) error {
+	for _, f := range rv.keyHints {
 		if f["fpr"] != key.fpr {
 			fmt.Fprintln(stderr, "mdsig: "+i18n.T("revoke.pgp_key_mismatch", safeText(f["fpr"])))
 			break
 		}
 	}
-
 	ps, dispose, err := key.signer(so)
 	if err != nil {
 		return err
 	}
 	defer dispose()
-	res, err := mdsig.SignDocument(context.Background(), body, mdsig.SignOptions{PGP: ps, Method: "pgp", SignerID: o.signer})
+	res, err := mdsig.SignDocument(context.Background(), rv.list, mdsig.SignOptions{PGP: ps, Method: "pgp", SignerID: o.signer})
 	if err != nil {
-		var ve *mdsig.ValueError
-		var se *mdsig.SignError
-		switch {
-		case errors.As(err, &ve):
-			return exitf(exitUsage, "%s", localize(ve.Msg))
-		case errors.As(err, &se):
-			return exitf(exitFail, "%s", localize(se.Msg))
-		default:
-			return exitf(exitFail, "%v", err)
-		}
+		return signErr(err, exitFail)
 	}
-	return finishRevoke(o, file, res.Text, indexes, urls, added)
+	return finishRevoke(o, rv, res.Text)
 }
 
-func finishRevoke(o *revokeOptions, file, list string, indexes, urls []string, added int) error {
-	if err := writeAtomic(o.list, []byte(list)); err != nil {
+func finishRevoke(o *revokeOptions, rv *revocation, signed string) error {
+	if err := writeAtomic(o.list, []byte(signed)); err != nil {
 		return ioErr(err)
 	}
-
-	fmt.Fprintln(stderr, i18n.T("revoke.done", strings.Join(indexes, ", "), file, o.list, added))
-	if len(urls) == 0 {
+	fmt.Fprintln(stderr, i18n.T("revoke.done", strings.Join(rv.indexes, ", "), rv.file, o.list, rv.added))
+	if len(rv.urls) == 0 {
 		fmt.Fprintln(stderr, "mdsig: "+i18n.T("revoke.no_url"))
 	} else {
 		fmt.Fprintln(stderr, i18n.T("revoke.publish"))
-		for _, u := range urls {
+		for _, u := range rv.urls {
 			fmt.Fprintln(stderr, "  "+safeText(u))
 		}
 	}

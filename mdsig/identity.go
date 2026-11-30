@@ -60,7 +60,16 @@ func isSelector(s string) bool { return selectorRe.MatchString(s) }
 // SPEC 6.1: rp_id is a domain; "localhost" is kept for development passkeys
 func isRPID(s string) bool { return s == "localhost" || isLdhDomain(s) }
 
+const roleRule = "role must be one word: [a-z0-9][a-z0-9._-]*"
+
 func isRole(s string) bool { return roleRe.MatchString(s) }
+
+func CheckRole(s string) string {
+	if isRole(s) {
+		return ""
+	}
+	return roleRule
+}
 
 func CheckSignerID(method, signer string) string {
 	if strings.Contains(signer, "*") {

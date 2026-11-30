@@ -33,9 +33,6 @@ type der struct {
 	children []*der
 }
 
-// a real TimeStampResp nests about 10 levels
-const maxDerDepth = 32
-
 func parseDer(b []byte, offset int) (*der, int, error) {
 	return parseDerAt(b, offset, 0)
 }

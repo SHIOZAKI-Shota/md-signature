@@ -1,3 +1,4 @@
+import { MAX_DECODED_BYTES } from "./registry.ts";
 const enc = new TextEncoder();
 
 export function utf8(s: string): Uint8Array {
@@ -89,8 +90,6 @@ export function gunzip(data: Uint8Array, maxBytes = Infinity): Promise<Uint8Arra
   return pipe(data, new DecompressionStream("gzip") as never, maxBytes);
 }
 
-// SPEC 4.6: the value is unsigned, so the decompressed size is capped
-export const MAX_DECODED_BYTES = 1024 * 1024;
 
 export async function decodePrefixedBinary(v: string, maxBytes = MAX_DECODED_BYTES): Promise<Uint8Array> {
   const i = v.indexOf(":");

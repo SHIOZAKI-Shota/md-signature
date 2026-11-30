@@ -1,4 +1,5 @@
 import { concat, fromBase64, toBase64, toBase64Unpadded, utf8, bytesEqual } from "./encoding.ts";
+import { HASHES } from "./registry.ts";
 
 const subtle = globalThis.crypto.subtle;
 
@@ -6,10 +7,10 @@ const subtle = globalThis.crypto.subtle;
 export const PKCS8_ED25519_PREFIX =new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
 const SPKI_ED25519_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
 
-export type HashAlg = "sha256" | "sha512";
+export type HashAlg = (typeof HASHES)[number];
 
 export function isSupportedHash(alg: string): alg is HashAlg {
-  return alg === "sha256" || alg === "sha512";
+  return (HASHES as readonly string[]).includes(alg);
 }
 
 export async function digest(alg: HashAlg, data: Uint8Array): Promise<Uint8Array> {

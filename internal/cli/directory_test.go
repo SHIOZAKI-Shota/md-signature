@@ -36,7 +36,7 @@ func TestDirectoryTrustList(t *testing.T) {
 
 func TestSignDirectoryFlags(t *testing.T) {
 	isolate(t)
-	if err := runSign(&signOptions{method: "tofu", signer: "bob@laptop", noEmbedKey: true}, "x.md"); err == nil || !strings.Contains(err.Error(), "--no-embed-key") {
+	if err := runSign(&signOptions{keyOptions: keyOptions{method: "tofu", signer: "bob@laptop"}, noEmbedKey: true}, "x.md"); err == nil || !strings.Contains(err.Error(), "--no-embed-key") {
 		t.Fatalf("--no-embed-key with tofu: %v", err)
 	}
 }

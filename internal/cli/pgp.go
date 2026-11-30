@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -405,32 +404,4 @@ func gpgKeyLabel(o *signOptions) string {
 		return i18n.T("sign.gpg_default_key")
 	}
 	return o.localUser
-}
-
-const pgpAlgoRSA = 1
-
-// CLI_SPEC 3.1: the public-key algorithm of the signature packet in a sig value (0 when it cannot be read)
-func pgpSigAlgo(sig string) int {
-	b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(strings.Join(strings.Fields(sig), ""), "base64:"))
-	if err != nil || len(b) < 2 {
-		return 0
-	}
-	var body []byte
-	switch {
-	case b[0] == 0xC2:
-		switch l := b[1]; {
-		case l < 192:
-			body = b[2:]
-		case l < 224:
-			body = b[min(3, len(b)):]
-		case l == 255:
-			body = b[min(6, len(b)):]
-		}
-	case b[0]&0xFC == 0x88 && b[0]&3 != 3:
-		body = b[min(1+[]int{1, 2, 4}[b[0]&3], len(b)):]
-	}
-	if len(body) < 3 {
-		return 0
-	}
-	return int(body[2])
 }

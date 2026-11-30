@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -36,7 +35,7 @@ func newTimestampCmd() *cobra.Command {
 	f.StringVar(&o.tsa, "tsa", mdsig.DefaultTSAURL, "URL of the RFC 3161 time-stamping authority")
 	f.StringVar(&o.hash, "hash", "sha256", "imprint and block hash: sha256, or sha512 for a renewal that must outlive SHA-256")
 	f.StringVar(&o.reason, "reason", "", "free-text reason")
-	f.StringArrayVar(&o.tsaRoots, "tsa-root", nil, "also trust this root certificate when checking a timestamp token (PEM or DER file; repeatable)")
+	addTSARootFlag(f, &o.tsaRoots)
 	f.BoolVar(&o.toStdout, "stdout", false, "write the result to stdout instead of changing the file")
 	return c
 }
@@ -45,9 +44,9 @@ func runTimestamp(o *timestampOptions, file string) error {
 	if o.hash != "sha256" && o.hash != "sha512" {
 		return exitf(exitUsage, "%s", i18n.T("timestamp.bad_hash", o.hash))
 	}
-	roots, err := mdsig.LoadTSARoots(o.tsaRoots)
+	roots, err := loadTSARoots(o.tsaRoots)
 	if err != nil {
-		return exitf(exitUsage, "%s", i18n.T("tsa.bad_root", err))
+		return err
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
@@ -61,23 +60,10 @@ func runTimestamp(o *timestampOptions, file string) error {
 		HTTPClient: httpClientWithTimeout(30 * time.Second),
 	})
 	if err != nil {
-		var ve *mdsig.ValueError
-		var se *mdsig.SignError
-		switch {
-		case errors.As(err, &ve):
-			return exitf(exitUsage, "%s", localize(ve.Msg))
-		case errors.As(err, &se):
-			return exitf(exitFail, "%s", localize(se.Msg))
-		default:
-			return exitf(exitNetwork, "%v", err)
-		}
+		return signErr(err, exitNetwork)
 	}
-	if o.toStdout {
-		if _, err := fmt.Fprint(stdout, res.Text); err != nil {
-			return ioErr(err)
-		}
-	} else if err := writeAtomic(file, []byte(res.Text)); err != nil {
-		return ioErr(err)
+	if err := writeDocument(file, res.Text, o.toStdout); err != nil {
+		return err
 	}
 	fmt.Fprintln(stderr, i18n.T("timestamp.done", file, res.Previous+1, o.tsa))
 	return nil

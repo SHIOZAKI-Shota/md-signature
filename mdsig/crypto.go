@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"slices"
 	"strings"
 )
 
@@ -54,7 +55,7 @@ func ed25519Verify(publicKey, sig, data []byte) bool {
 	return ed25519.Verify(ed25519.PublicKey(pk), data, sig)
 }
 
-func IsSupportedHash(alg string) bool { return alg == "sha256" || alg == "sha512" }
+func IsSupportedHash(alg string) bool { return slices.Contains(supportedHashes, alg) }
 
 func digestBytes(alg string, data []byte) []byte {
 	var h hash.Hash

@@ -24,16 +24,16 @@ import (
 )
 
 type signOptions struct {
-	method, signer, keyPath, selector, role, reason, tsa string
-	displayName                                          string
-	toStdout, force                                      bool
-	expires, revocationURL                               string
-	scope, require, resources                            []string
-	autoResources                                        bool
-	interactive                                          bool
-	localUser, pgpKey                                    string
-	tsaRoots                                             []string
-	embedKey, noEmbedKey                                 bool
+	keyOptions
+	role, reason, tsa         string
+	displayName               string
+	toStdout, force           bool
+	expires, revocationURL    string
+	scope, require, resources []string
+	autoResources             bool
+	interactive               bool
+	tsaRoots                  []string
+	embedKey, noEmbedKey      bool
 }
 
 var urlArg = regexp.MustCompile(`^https?://`)
@@ -75,18 +75,13 @@ with -m pgp it comes from gpg or --pgp-key.`,
 		},
 	}
 	f := c.Flags()
-	f.StringVarP(&o.method, "method", "m", "git-hosting", "git-hosting, dns, tofu, pgp, or directory")
-	f.StringVarP(&o.signer, "signer", "s", "", "signer ID: github.com/alice, example.com, bob@laptop, alice@example.com, ... (required; pgp: defaults to the key's email)")
-	f.StringVarP(&o.keyPath, "key", "k", "", "OpenSSH Ed25519 private key file (default: ssh-agent, then ~/.ssh/id_ed25519)")
-	f.StringVar(&o.selector, "selector", "", "dns only: DNS selector")
-	f.StringVarP(&o.localUser, "local-user", "u", "", "pgp only: key for gpg to sign with (fingerprint or user ID; default: gpg's default key)")
-	f.StringVar(&o.pgpKey, "pgp-key", "", "pgp only: ASCII-armored OpenPGP secret key file to sign with directly instead of gpg")
+	o.keyOptions.addFlags(f, "signer ID: github.com/alice, example.com, bob@laptop, alice@example.com, ... (required; pgp: defaults to the key's email)")
 	f.StringVarP(&o.role, "role", "r", "", "author, reviewer, approver, witness, or any word matching [a-z0-9][a-z0-9._-]*")
 	f.StringVar(&o.displayName, "display-name", "", "self-declared name for the signature table (at most 64 characters)")
 	f.StringVar(&o.reason, "reason", "", "free-text reason")
 	f.StringVar(&o.tsa, "tsa", "", "append a tsa block with an RFC 3161 timestamp after the signature (default URL "+mdsig.DefaultTSAURL+"; use --tsa=URL for another TSA)")
 	f.Lookup("tsa").NoOptDefVal = mdsig.DefaultTSAURL
-	f.StringArrayVar(&o.tsaRoots, "tsa-root", nil, "also trust this root certificate when checking a timestamp token (PEM or DER file; repeatable)")
+	addTSARootFlag(f, &o.tsaRoots)
 	f.BoolVar(&o.toStdout, "stdout", false, "write the signed document to stdout instead of changing the file")
 	f.BoolVar(&o.embedKey, "embed-key", false, "dns, git-hosting, and directory: also write the public key into the block, so the signature can still be checked after the key is removed (directory does this by default)")
 	f.BoolVar(&o.noEmbedKey, "no-embed-key", false, "directory only: do not write the public key into the block")
@@ -101,18 +96,12 @@ with -m pgp it comes from gpg or --pgp-key.`,
 }
 
 func runSign(o *signOptions, file string) error {
-	switch o.method {
-	case "git-hosting", "dns", "tofu", "pgp", "directory":
-	default:
-		return exitf(exitUsage, "%s", i18n.T("sign.bad_method", o.method))
+	if err := o.keyOptions.check(); err != nil {
+		return err
 	}
-	isPgp := o.method == "pgp"
-	if o.signer == "" && !isPgp {
-		return exitf(exitUsage, "%s", i18n.T("sign.signer_required"))
-	}
-	tsaRoots, rootErr := mdsig.LoadTSARoots(o.tsaRoots)
-	if rootErr != nil {
-		return exitf(exitUsage, "%s", i18n.T("tsa.bad_root", rootErr))
+	tsaRoots, err := loadTSARoots(o.tsaRoots)
+	if err != nil {
+		return err
 	}
 	if len(tsaRoots) > 0 && o.tsa == "" {
 		return exitf(exitUsage, "%s", i18n.T("sign.tsa_root_needs_tsa"))
@@ -123,19 +112,13 @@ func runSign(o *signOptions, file string) error {
 	if o.noEmbedKey && o.method != "directory" {
 		return exitf(exitUsage, "%s", i18n.T("sign.no_embed_key_method", o.method))
 	}
-	if o.selector != "" && o.method != "dns" {
-		return exitf(exitUsage, "%s", i18n.T("sign.selector_dns_only"))
-	}
-	if err := checkPgpFlags(o); err != nil {
-		return err
-	}
 	// validate before any passphrase prompt or agent access
-	for k, v := range map[string]string{"signer": o.signer, "selector": o.selector, "role": o.role, "display_name": o.displayName, "reason": o.reason, "tsa": o.tsa} {
+	for k, v := range map[string]string{"role": o.role, "display_name": o.displayName, "reason": o.reason, "tsa": o.tsa} {
 		if v == "" {
 			continue
 		}
 		if e := mdsig.ValidateValue(v); e != "" {
-			return exitf(exitUsage, "%s: %s", k, e)
+			return exitf(exitUsage, "%s: %s", k, localize(e))
 		}
 	}
 
@@ -154,6 +137,37 @@ func runSign(o *signOptions, file string) error {
 	text := string(data)
 
 	ctx := context.Background()
+	items, err := signResources(ctx, o, file, text)
+	if err != nil {
+		return err
+	}
+	signer, pgpSigner, dispose, err := signingKey(ctx, o)
+	if err != nil {
+		return err
+	}
+	defer dispose()
+
+	res, err := mdsig.SignDocument(ctx, text, mdsig.SignOptions{
+		Signer: signer, PGP: pgpSigner, Method: o.method, SignerID: o.signer, Selector: o.selector,
+		DisplayName: o.displayName, Role: o.role, Reason: o.reason, TSAURL: o.tsa, TSA: mdsig.TSAVerifyOptions{ExtraRoots: tsaRoots}, Force: o.force,
+		Scope: ext.scope, Require: ext.require, Expires: ext.expires, RevocationURL: o.revocationURL, Resources: items,
+		HTTPClient: httpClientWithTimeout(30 * time.Second), EmbedKey: o.embedKey, OmitKeySnapshot: o.noEmbedKey,
+	})
+	if err != nil {
+		if o.tsa != "" {
+			return signErr(err, exitNetwork)
+		}
+		return signErr(err, exitFail)
+	}
+
+	if err := writeDocument(file, res.Text, o.toStdout); err != nil {
+		return err
+	}
+	reportSigned(ctx, o, file, res, signer)
+	return nil
+}
+
+func signResources(ctx context.Context, o *signOptions, file, text string) ([]mdsig.ResourceItem, error) {
 	var refs []string
 	for _, r := range o.resources {
 		if !isRemoteRef(r) {
@@ -164,65 +178,36 @@ func runSign(o *signOptions, file string) error {
 	if o.autoResources {
 		refs = append(refs, mdsig.FindLocalImages(mdsig.ParseDocument(text).Body)...)
 	}
-	items, err := loadSignResources(ctx, filepath.Dir(file), refs)
+	return loadSignResources(ctx, filepath.Dir(file), refs)
+}
+
+// pgp: fills o.signer from the key when it is empty
+func signingKey(ctx context.Context, o *signOptions) (mdsig.Signer, mdsig.PGPSigner, func(), error) {
+	if o.method != "pgp" {
+		signer, err := discoverSigner(ctx, o)
+		return signer, nil, func() {}, err
+	}
+	key, err := loadPgpKey(ctx, o, time.Now())
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
-
-	var signer mdsig.Signer
-	var pgpSigner mdsig.PGPSigner
-	if isPgp {
-		key, err := loadPgpKey(ctx, o, time.Now())
-		if err != nil {
-			return err
+	if o.signer == "" {
+		if o.signer, err = choosePgpEmail(o, key.emails); err != nil {
+			return nil, nil, nil, err
 		}
-		if o.signer == "" {
-			if o.signer, err = choosePgpEmail(o, key.emails); err != nil {
-				return err
-			}
-		}
-		ps, dispose, err := key.signer(o)
-		if err != nil {
-			return err
-		}
-		defer dispose()
-		pgpSigner = ps
-	} else if signer, err = discoverSigner(ctx, o); err != nil {
-		return err
 	}
-
-	res, err := mdsig.SignDocument(ctx, text, mdsig.SignOptions{
-		Signer: signer, PGP: pgpSigner, Method: o.method, SignerID: o.signer, Selector: o.selector,
-		DisplayName: o.displayName, Role: o.role, Reason: o.reason, TSAURL: o.tsa, TSA: mdsig.TSAVerifyOptions{ExtraRoots: tsaRoots}, Force: o.force,
-		Scope: ext.scope, Require: ext.require, Expires: ext.expires, RevocationURL: o.revocationURL, Resources: items,
-		HTTPClient: httpClientWithTimeout(30 * time.Second), EmbedKey: o.embedKey, OmitKeySnapshot: o.noEmbedKey,
-	})
+	ps, dispose, err := key.signer(o)
 	if err != nil {
-		var ve *mdsig.ValueError
-		var se *mdsig.SignError
-		switch {
-		case errors.As(err, &ve):
-			return exitf(exitUsage, "%s", localize(ve.Msg))
-		case errors.As(err, &se):
-			return exitf(exitFail, "%s", localize(se.Msg))
-		case o.tsa != "":
-			return exitf(exitNetwork, "%v", err)
-		default:
-			return exitf(exitFail, "%v", err)
-		}
+		return nil, nil, nil, err
 	}
+	return nil, ps, dispose, nil
+}
 
-	if o.toStdout {
-		if _, err := fmt.Fprint(stdout, res.Text); err != nil {
-			return ioErr(err)
-		}
-	} else if err := writeAtomic(file, []byte(res.Text)); err != nil {
-		return ioErr(err)
-	}
+func reportSigned(ctx context.Context, o *signOptions, file string, res *mdsig.SignResult, signer mdsig.Signer) {
 	if o.method == "directory" {
 		warnIfUnpublished(ctx, res.Fields, signer.PublicKey())
 	}
-	if isPgp && pgpSigAlgo(res.Fields["sig"]) == pgpAlgoRSA {
+	if res.PGPAlgorithm == "rsa" {
 		fmt.Fprintln(stderr, i18n.T("sign.pgp_rsa_hint"))
 	}
 	if o.interactive {
@@ -230,7 +215,6 @@ func runSign(o *signOptions, file string) error {
 	} else {
 		fmt.Fprintln(stderr, i18n.T("sign.done", file, res.Previous+1, o.method, res.Fields["signer"]))
 	}
-	return nil
 }
 
 type signExtensions struct {
@@ -522,22 +506,4 @@ func agentSigner(ctx context.Context, o *signOptions) mdsig.Signer {
 		return candidates[0]
 	}
 	return candidates[choice]
-}
-
-func checkPgpFlags(o *signOptions) error {
-	if o.method != "pgp" {
-		for flag, v := range map[string]string{"--local-user": o.localUser, "--pgp-key": o.pgpKey} {
-			if v != "" {
-				return exitf(exitUsage, "%s", i18n.T("sign.pgp_only", flag))
-			}
-		}
-		return nil
-	}
-	if o.keyPath != "" {
-		return exitf(exitUsage, "%s", i18n.T("sign.key_not_pgp"))
-	}
-	if o.localUser != "" && o.pgpKey != "" {
-		return exitf(exitUsage, "%s", i18n.T("sign.pgp_key_and_local_user"))
-	}
-	return nil
 }

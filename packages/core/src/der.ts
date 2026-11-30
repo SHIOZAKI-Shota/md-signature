@@ -1,3 +1,4 @@
+import { MAX_DER_DEPTH } from "./registry.ts";
 export interface Der {
   tag: number;
   bytes: Uint8Array;
@@ -5,8 +6,6 @@ export interface Der {
   children?: Der[];
 }
 
-// a real TimeStampResp nests about 10 levels
-const MAX_DER_DEPTH = 32;
 
 export function parseDer(b: Uint8Array, offset = 0, depth = 0): { node: Der; next: number } {
   if (depth > MAX_DER_DEPTH) throw new Error("DER: nested too deeply");

@@ -2,6 +2,7 @@ package mdsig
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"slices"
@@ -80,22 +81,13 @@ type ParsedRequire struct {
 	Hints []string
 }
 
-var requireMethods = map[string]bool{"dns": true, "git-hosting": true, "tofu": true, "pgp": true, "directory": true}
-
-// SPEC 5.8.10: minimum limits every verifier supports
-const (
-	maxRequireLines = 64
-	maxRequireSteps = 16
-)
-
 var (
-	reqAttrs           = map[string]string{"role": listAttrValue, "user_verified": listAttrFlag, "member_of": listAttrValue, "pubkey": listAttrValue}
-	methodRe           = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
-	countRe            = regexp.MustCompile(`^[1-9][0-9]{0,3}$`)
-	legacyOrderRe      = regexp.MustCompile(`^order (pending|guide|strict)$`)
-	legacyStepRe       = regexp.MustCompile(`^step [1-9][0-9]*(?: any ([1-9][0-9]*))?$`)
-	rosterURLRe        = regexp.MustCompile(`^https://([^/?#@:]*)(?::([0-9]*))?([/?][^#]*)?$`)
-	userVerifiedMethod = map[string]bool{"dns": true, "directory": true, "tofu": true}
+	reqAttrs      = map[string]string{"role": listAttrValue, "user_verified": listAttrFlag, "member_of": listAttrValue, "pubkey": listAttrValue}
+	methodRe      = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	countRe       = regexp.MustCompile(`^[1-9][0-9]{0,3}$`)
+	legacyOrderRe = regexp.MustCompile(`^order (pending|guide|strict)$`)
+	legacyStepRe  = regexp.MustCompile(`^step [1-9][0-9]*(?: any ([1-9][0-9]*))?$`)
+	rosterURLRe   = regexp.MustCompile(`^https://([^/?#@:]*)(?::([0-9]*))?([/?][^#]*)?$`)
 )
 
 type rosterRef struct {
@@ -140,179 +132,229 @@ func checkPattern(method, signer string) string {
 	return fmt.Sprintf("%q is not one of the patterns dns:*, dns:*.<domain>, directory:*, directory:*@<domain>, pgp:*, pgp:*@<domain>, git-hosting:*", method+":"+signer)
 }
 
+// --- parsing (SPEC 5.8.1); same steps as parseRequire in agreement.ts
+
+type requireParser struct {
+	p          *ParsedRequire
+	declaredBy int
+	steps      []*RequireStep
+	implicit   *RequireStep // requirement lines before any "step" line
+}
+
+func (q *requireParser) errf(format string, a ...any) {
+	q.p.Errors = append(q.p.Errors, fmt.Sprintf(format, a...))
+}
+
+func (q *requireParser) hint(lineNo int, format string, a ...any) {
+	q.p.Hints = append(q.p.Hints, fmt.Sprintf("require line %d: ", lineNo)+fmt.Sprintf(format, a...))
+}
+
+func (q *requireParser) unknownAttribute(lineNo int, name string) {
+	q.p.Unsupported = append(q.p.Unsupported, fmt.Sprintf("require line %d: unknown attribute %q", lineNo, name))
+}
+
 func ParseRequire(value string, declaredBy int) *ParsedRequire {
-	p := &ParsedRequire{Spec: RequireSpec{Order: OrderPending}}
+	q := &requireParser{p: &ParsedRequire{Spec: RequireSpec{Order: OrderPending}}, declaredBy: declaredBy}
 	raws := strings.Split(value, "\n")
-	var steps []*RequireStep
-	var implicit *RequireStep
-	errf := func(format string, a ...any) { p.Errors = append(p.Errors, fmt.Sprintf(format, a...)) }
 	for i, raw := range raws {
-		lineNo := i + 1
-		text := strings.TrimLeft(raw, " ")
-		word, _, _ := strings.Cut(text, " ")
-		if strings.Contains(raw, "\t") {
-			p.Hints = append(p.Hints, fmt.Sprintf("require line %d: tabs are not allowed; indent with spaces", lineNo))
-		}
-		switch word {
-		case "order":
-			if legacyOrderRe.MatchString(text) {
-				p.Hints = append(p.Hints, fmt.Sprintf("require line %d: write \"order mode=%s\" (format 0.1)", lineNo, text[6:]))
-			}
-			if i != 0 {
-				errf("require line %d: \"order\" must be the first line", lineNo)
-				continue
-			}
-			l, e := parseListLine(raw, map[string]string{"mode": listAttrValue})
-			if l == nil {
-				errf("require line %d: %s", lineNo, e)
-				continue
-			}
-			if len(l.unknown) > 0 {
-				p.Unsupported = append(p.Unsupported, fmt.Sprintf("require line %d: unknown attribute %q", lineNo, l.unknown[0]))
-				continue
-			}
-			mode, _ := l.get("mode")
-			if mode.value != OrderPending && mode.value != OrderGuide && mode.value != OrderStrict {
-				errf("require line %d: expected \"order mode=pending|guide|strict\"", lineNo)
-				continue
-			}
-			p.Spec.Order = mode.value
-			continue
-		case "step":
-			if m := legacyStepRe.FindStringSubmatch(text); m != nil {
-				anyPart := ""
-				if m[1] != "" {
-					anyPart = " any=" + m[1]
-				}
-				p.Hints = append(p.Hints, fmt.Sprintf("require line %d: write \"step%s\"; steps are numbered by their position (format 0.1)", lineNo, anyPart))
-			}
-			if implicit != nil {
-				errf("require line %d: a requirement line cannot come before the first \"step\" line", lineNo)
-				continue
-			}
-			l, e := parseListLine(raw, map[string]string{"any": listAttrValue})
-			if l == nil {
-				errf("require line %d: %s", lineNo, e)
-				continue
-			}
-			if len(l.unknown) > 0 {
-				p.Unsupported = append(p.Unsupported, fmt.Sprintf("require line %d: unknown attribute %q", lineNo, l.unknown[0]))
-				continue
-			}
-			n := 0
-			if a, ok := l.get("any"); ok {
-				if !countRe.MatchString(a.value) {
-					errf("require line %d: any= needs a count from 1 to 9999", lineNo)
-					continue
-				}
-				n, _ = strconv.Atoi(a.value)
-			}
-			steps = append(steps, &RequireStep{Step: len(steps) + 1, Any: n})
-			continue
-		}
-		l, e := parseListLine(raw, reqAttrs)
-		if l == nil {
-			errf("require line %d: %s", lineNo, e)
-			continue
-		}
-		var target *RequireStep
-		if len(steps) > 0 {
-			target = steps[len(steps)-1]
-		} else {
-			if implicit == nil {
-				implicit = &RequireStep{Step: 1}
-			}
-			target = implicit
-		}
-		method, signer := "", ""
-		if c := strings.IndexByte(l.target, ':'); c > 0 {
-			method, signer = l.target[:c], l.target[c+1:]
-		}
-		if !methodRe.MatchString(method) || signer == "" {
-			errf("require line %d: expected \"<method>:<signer> [attribute ...]\", got %s", lineNo, jsonString(raw))
-			continue
-		}
-		if method == "tsa" {
-			errf("require line %d: a tsa block cannot be required", lineNo)
-			continue
-		}
-		if len(l.unknown) > 0 {
-			if len(l.unknown) == 1 && len(l.attrs) == 1 && roleRe.MatchString(l.unknown[0]) {
-				p.Hints = append(p.Hints, fmt.Sprintf("require line %d: write the role as \"role=%s\" (format 0.1)", lineNo, l.unknown[0]))
-			}
-			p.Unsupported = append(p.Unsupported, fmt.Sprintf("require line %d: unknown attribute %q", lineNo, l.unknown[0]))
-			continue
-		}
-		if !requireMethods[method] {
-			p.Unsupported = append(p.Unsupported, fmt.Sprintf("require line %d: unknown method %q", lineNo, method))
-			continue
-		}
-		pattern := strings.Contains(signer, "*")
-		var se string
-		if pattern {
-			se = checkPattern(method, signer)
-		} else {
-			se = CheckSignerID(method, signer)
-		}
-		if se != "" {
-			errf("require line %d: %s", lineNo, se)
-			continue
-		}
-		var attrs RequirementAttributes
-		if role, ok := l.get("role"); ok {
-			if !roleRe.MatchString(role.value) {
-				errf("require line %d: role must match [a-z0-9][a-z0-9._-]*", lineNo)
-				continue
-			}
-			attrs.Role = role.value
-		}
-		if pk, ok := l.get("pubkey"); ok {
-			if method != "tofu" {
-				errf("require line %d: pubkey= is only allowed on tofu lines", lineNo)
-				continue
-			}
-			kt, _, ok := decodeKeyValue(pk.value)
-			if !ok || (kt != "ed25519" && kt != "es256") {
-				errf("require line %d: pubkey= must be ed25519:<base64> or es256:<base64>", lineNo)
-				continue
-			}
-			attrs.Pubkey = pk.value
-		}
-		if _, ok := l.get("user_verified"); ok {
-			if !userVerifiedMethod[method] {
-				errf("require line %d: user_verified is only allowed on dns, directory, and tofu lines", lineNo)
-				continue
-			}
-			// SPEC 5.8.2: anyone can make a tofu key, so the key has to be pinned
-			if method == "tofu" && attrs.Pubkey == "" {
-				errf("require line %d: user_verified on a tofu line needs pubkey=", lineNo)
-				continue
-			}
-			attrs.UserVerified = true
-		}
-		if mo, ok := l.get("member_of"); ok {
-			if method == "tofu" {
-				errf("require line %d: member_of is not allowed on tofu lines", lineNo)
-				continue
-			}
-			if _, ok := parseRosterRef(mo.value); !ok {
-				errf("require line %d: member_of must be an https URL (no userinfo, fragment, or port other than 443) or dns:<domain>", lineNo)
-				continue
-			}
-			attrs.MemberOf = mo.value
-		}
-		target.Lines = append(target.Lines, Requirement{Method: method, Signer: signer, Pattern: pattern, Attributes: attrs, DeclaredBy: declaredBy, Step: target.Step, Any: target.Any, Line: lineNo})
+		q.parseLine(i+1, raw)
 	}
-	if implicit != nil {
-		steps = append(steps, implicit)
+	if q.implicit != nil {
+		q.steps = append(q.steps, q.implicit)
 	}
-	if len(steps) == 0 && len(p.Errors) == 0 && len(p.Unsupported) == 0 {
+	q.checkSteps()
+	p := q.p
+	switch {
+	case len(raws) > maxRequireLines:
+		p.OverLimit = fmt.Sprintf("require has %d lines (verifiers need to support only %d)", len(raws), maxRequireLines)
+	case len(q.steps) > maxRequireSteps:
+		p.OverLimit = fmt.Sprintf("require has %d steps (verifiers need to support only %d)", len(q.steps), maxRequireSteps)
+	}
+	p.Spec.Steps = make([]RequireStep, len(q.steps))
+	p.Requirements = []Requirement{}
+	for i, s := range q.steps {
+		p.Spec.Steps[i] = *s
+		p.Requirements = append(p.Requirements, s.Lines...)
+	}
+	return p
+}
+
+func (q *requireParser) parseLine(lineNo int, raw string) {
+	text := strings.TrimLeft(raw, " ")
+	if strings.Contains(raw, "\t") {
+		q.hint(lineNo, "tabs are not allowed; indent with spaces")
+	}
+	switch word, _, _ := strings.Cut(text, " "); word {
+	case "order":
+		q.parseOrderLine(lineNo, raw, text)
+	case "step":
+		q.parseStepLine(lineNo, raw, text)
+	default:
+		q.parseRequirementLine(lineNo, raw)
+	}
+}
+
+func (q *requireParser) parseOrderLine(lineNo int, raw, text string) {
+	if legacyOrderRe.MatchString(text) {
+		q.hint(lineNo, "write \"order mode=%s\" (format 0.1)", text[6:])
+	}
+	if lineNo != 1 {
+		q.errf("require line %d: \"order\" must be the first line", lineNo)
+		return
+	}
+	l, e := parseListLine(raw, map[string]string{"mode": listAttrValue})
+	if l == nil {
+		q.errf("require line %d: %s", lineNo, e)
+		return
+	}
+	if len(l.unknown) > 0 {
+		q.unknownAttribute(lineNo, l.unknown[0])
+		return
+	}
+	mode, _ := l.get("mode")
+	if mode.value != OrderPending && mode.value != OrderGuide && mode.value != OrderStrict {
+		q.errf("require line %d: expected \"order mode=pending|guide|strict\"", lineNo)
+		return
+	}
+	q.p.Spec.Order = mode.value
+}
+
+func (q *requireParser) parseStepLine(lineNo int, raw, text string) {
+	if m := legacyStepRe.FindStringSubmatch(text); m != nil {
+		anyPart := ""
+		if m[1] != "" {
+			anyPart = " any=" + m[1]
+		}
+		q.hint(lineNo, "write \"step%s\"; steps are numbered by their position (format 0.1)", anyPart)
+	}
+	if q.implicit != nil {
+		q.errf("require line %d: a requirement line cannot come before the first \"step\" line", lineNo)
+		return
+	}
+	l, e := parseListLine(raw, map[string]string{"any": listAttrValue})
+	if l == nil {
+		q.errf("require line %d: %s", lineNo, e)
+		return
+	}
+	if len(l.unknown) > 0 {
+		q.unknownAttribute(lineNo, l.unknown[0])
+		return
+	}
+	n := 0
+	if a, ok := l.get("any"); ok {
+		if !countRe.MatchString(a.value) {
+			q.errf("require line %d: any= needs a count from 1 to 9999", lineNo)
+			return
+		}
+		n, _ = strconv.Atoi(a.value)
+	}
+	q.steps = append(q.steps, &RequireStep{Step: len(q.steps) + 1, Any: n})
+}
+
+func (q *requireParser) parseRequirementLine(lineNo int, raw string) {
+	l, e := parseListLine(raw, reqAttrs)
+	if l == nil {
+		q.errf("require line %d: %s", lineNo, e)
+		return
+	}
+	// a line that parses opens the implicit step even when it is rejected below, so a later "step" line is an error
+	target := q.implicit
+	if len(q.steps) > 0 {
+		target = q.steps[len(q.steps)-1]
+	} else if target == nil {
+		q.implicit = &RequireStep{Step: 1}
+		target = q.implicit
+	}
+	method, signer := "", ""
+	if c := strings.IndexByte(l.target, ':'); c > 0 {
+		method, signer = l.target[:c], l.target[c+1:]
+	}
+	if !methodRe.MatchString(method) || signer == "" {
+		q.errf("require line %d: expected \"<method>:<signer> [attribute ...]\", got %s", lineNo, jsonString(raw))
+		return
+	}
+	if method == "tsa" {
+		q.errf("require line %d: a tsa block cannot be required", lineNo)
+		return
+	}
+	if len(l.unknown) > 0 {
+		if len(l.unknown) == 1 && len(l.attrs) == 1 && isRole(l.unknown[0]) {
+			q.hint(lineNo, "write the role as \"role=%s\" (format 0.1)", l.unknown[0])
+		}
+		q.unknownAttribute(lineNo, l.unknown[0])
+		return
+	}
+	if !requireMethods[method] {
+		q.p.Unsupported = append(q.p.Unsupported, fmt.Sprintf("require line %d: unknown method %q", lineNo, method))
+		return
+	}
+	pattern := strings.Contains(signer, "*")
+	var se string
+	if pattern {
+		se = checkPattern(method, signer)
+	} else {
+		se = CheckSignerID(method, signer)
+	}
+	if se != "" {
+		q.errf("require line %d: %s", lineNo, se)
+		return
+	}
+	attrs, ae := requirementAttributes(method, l)
+	if ae != "" {
+		q.errf("require line %d: %s", lineNo, ae)
+		return
+	}
+	target.Lines = append(target.Lines, Requirement{Method: method, Signer: signer, Pattern: pattern, Attributes: attrs, DeclaredBy: q.declaredBy, Step: target.Step, Any: target.Any, Line: lineNo})
+}
+
+func requirementAttributes(method string, l *listLine) (RequirementAttributes, string) {
+	var attrs RequirementAttributes
+	if role, ok := l.get("role"); ok {
+		if !isRole(role.value) {
+			return attrs, roleRule
+		}
+		attrs.Role = role.value
+	}
+	if pk, ok := l.get("pubkey"); ok {
+		if method != "tofu" {
+			return attrs, "pubkey= is only allowed on tofu lines"
+		}
+		if kt, _, ok := decodeKeyValue(pk.value); !ok || (kt != "ed25519" && kt != "es256") {
+			return attrs, "pubkey= must be ed25519:<base64> or es256:<base64>"
+		}
+		attrs.Pubkey = pk.value
+	}
+	if _, ok := l.get("user_verified"); ok {
+		if !userVerifiedMethod[method] {
+			return attrs, "user_verified is only allowed on dns, directory, and tofu lines"
+		}
+		// SPEC 5.8.2: anyone can make a tofu key, so the key has to be pinned
+		if method == "tofu" && attrs.Pubkey == "" {
+			return attrs, "user_verified on a tofu line needs pubkey="
+		}
+		attrs.UserVerified = true
+	}
+	if mo, ok := l.get("member_of"); ok {
+		if method == "tofu" {
+			return attrs, "member_of is not allowed on tofu lines"
+		}
+		if _, ok := parseRosterRef(mo.value); !ok {
+			return attrs, "member_of must be an https URL (no userinfo, fragment, or port other than 443) or dns:<domain>"
+		}
+		attrs.MemberOf = mo.value
+	}
+	return attrs, ""
+}
+
+func (q *requireParser) checkSteps() {
+	p := q.p
+	if len(q.steps) == 0 && len(p.Errors) == 0 && len(p.Unsupported) == 0 {
 		p.Errors = append(p.Errors, "require: no requirement lines")
 	}
-	for _, s := range steps {
+	for _, s := range q.steps {
 		if len(s.Lines) == 0 {
 			if len(p.Unsupported) == 0 {
-				errf("require: step %d has no requirement", s.Step)
+				q.errf("require: step %d has no requirement", s.Step)
 			}
 			continue
 		}
@@ -324,7 +366,7 @@ func ParseRequire(value string, declaredBy int) *ParsedRequire {
 		}
 		// SPEC 5.8.1 rule 6: m distinct signers must be possible
 		if s.Any != 0 && !hasPattern && s.Any > len(named) {
-			errf("require: step %d asks for any=%d of %d different signers", s.Step, s.Any, len(named))
+			q.errf("require: step %d asks for any=%d of %d different signers", s.Step, s.Any, len(named))
 		}
 		if s.Any == 0 {
 			// SPEC 5.8.1 rule 7: one signer counts once per step, so two lines only it can fill can never both be met
@@ -335,31 +377,18 @@ func ParseRequire(value string, declaredBy int) *ParsedRequire {
 				}
 				id := l.Method + ":" + l.Signer
 				if seen[id] {
-					errf("require: %s appears twice in step %d, which has no any=", id, s.Step)
+					q.errf("require: %s appears twice in step %d, which has no any=", id, s.Step)
 				}
 				seen[id] = true
 			}
 		}
 	}
 	// SPEC 5.8.6: anyone can append a block, so under strict a pattern line would let a stranger cause a violation
-	if p.Spec.Order == OrderStrict && slices.ContainsFunc(steps, func(s *RequireStep) bool {
+	if p.Spec.Order == OrderStrict && slices.ContainsFunc(q.steps, func(s *RequireStep) bool {
 		return slices.ContainsFunc(s.Lines, func(l Requirement) bool { return l.Pattern })
 	}) {
 		p.Errors = append(p.Errors, "require: order mode=strict cannot be used with pattern lines")
 	}
-	switch {
-	case len(raws) > maxRequireLines:
-		p.OverLimit = fmt.Sprintf("require has %d lines (verifiers need to support only %d)", len(raws), maxRequireLines)
-	case len(steps) > maxRequireSteps:
-		p.OverLimit = fmt.Sprintf("require has %d steps (verifiers need to support only %d)", len(steps), maxRequireSteps)
-	}
-	p.Spec.Steps = make([]RequireStep, len(steps))
-	p.Requirements = []Requirement{}
-	for i, s := range steps {
-		p.Spec.Steps[i] = *s
-		p.Requirements = append(p.Requirements, s.Lines...)
-	}
-	return p
 }
 
 // --- evaluation
@@ -667,207 +696,235 @@ type declarationResult struct {
 	steps      []DeclarationStep
 }
 
-// SPEC 5.8.5, 5.8.6 and Appendix C evaluate()
+// SPEC 5.8.5, 5.8.6 and Appendix C evaluate(); same steps as evaluateDeclaration in agreement.ts
+type declarationEval struct {
+	decl            agreementBlock
+	spec            RequireSpec
+	declID          string
+	later           []agreementBlock // blocks after the declaring one, in order
+	oracle          membershipOracle
+	used            map[int]bool // blocks used by earlier steps of this declaration
+	prev            int          // the block that completed the previous step
+	firstIncomplete int
+	outcomes        []stepOutcome
+	causes          []string // why the status is undetermined
+	res             declarationResult
+}
+
 func evaluateDeclaration(decl agreementBlock, parsed *ParsedRequire, blocks []agreementBlock, oracle membershipOracle) declarationResult {
-	spec := parsed.Spec
-	d := decl.Index
-	declID := idOf(decl.Fields)
-	var later []agreementBlock
+	e := &declarationEval{decl: decl, spec: parsed.Spec, declID: idOf(decl.Fields), oracle: oracle, used: map[int]bool{}, prev: decl.Index}
 	for _, b := range blocks {
-		if b.Index > d {
-			later = append(later, b)
+		if b.Index > decl.Index {
+			e.later = append(e.later, b)
 		}
 	}
-	sort.SliceStable(later, func(i, j int) bool { return later[i].Index < later[j].Index })
-	used := map[int]bool{}
-	res := declarationResult{}
-	var outcomes []stepOutcome
-	prev := d
-	firstIncomplete := 0
-	var causes []string
-	addCause := func(c string) {
-		if !slices.Contains(causes, c) {
-			causes = append(causes, c)
-		}
+	sort.SliceStable(e.later, func(i, j int) bool { return e.later[i].Index < e.later[j].Index })
+	for _, s := range e.spec.Steps {
+		e.evaluateStep(s)
 	}
-	qualifies := func(b agreementBlock, l Requirement) bool {
-		return targetMatches(l, b.Fields) && !(l.Pattern && idOf(b.Fields) == declID) && attributeFailure(l, b, oracle) == ""
+	e.decideStatus()
+	e.res.next = e.nextStep()
+	if e.res.status == AgreementUndetermined {
+		e.res.detail = strings.Join(e.causes, "; ")
 	}
-	// SPEC 5.8.9: the first reason that applies, in this order
-	rejectReason := func(b agreementBlock, l Requirement, usedBefore map[int]bool, start int) string {
-		if b.Status == StatusUnresolved {
-			return RejectUnresolved
-		}
-		if b.Status != StatusValid {
-			return RejectNotValid
-		}
-		if _, ok := b.Fields["scope"]; ok {
-			return RejectScoped
-		}
-		if l.Pattern && idOf(b.Fields) == declID {
-			return RejectSelf
-		}
-		switch f := attributeFailure(l, b, oracle); f {
-		case "role":
-			return ""
-		case "":
-		default:
-			return f
-		}
-		if usedBefore[b.Index] {
-			return RejectBlocked
-		}
-		if b.Index <= start {
-			return RejectEarly
-		}
+	return e.res
+}
+
+func (e *declarationEval) addCause(c string) {
+	if !slices.Contains(e.causes, c) {
+		e.causes = append(e.causes, c)
+	}
+}
+
+func (e *declarationEval) qualifies(b agreementBlock, l Requirement) bool {
+	return targetMatches(l, b.Fields) && !(l.Pattern && idOf(b.Fields) == e.declID) && attributeFailure(l, b, e.oracle) == ""
+}
+
+// SPEC 5.8.9: the first reason that applies, in this order
+func (e *declarationEval) rejectReason(b agreementBlock, l Requirement, usedBefore map[int]bool, start int) string {
+	if b.Status == StatusUnresolved {
+		return RejectUnresolved
+	}
+	if b.Status != StatusValid {
+		return RejectNotValid
+	}
+	if _, ok := b.Fields["scope"]; ok {
+		return RejectScoped
+	}
+	if l.Pattern && idOf(b.Fields) == e.declID {
+		return RejectSelf
+	}
+	switch f := attributeFailure(l, b, e.oracle); f {
+	case "role":
 		return ""
-	}
-
-	for _, s := range spec.Steps {
-		start := d
-		if spec.Order == OrderPending {
-			start = prev
-		}
-		var eligible []agreementBlock
-		if start != infinity {
-			for _, b := range later {
-				_, scoped := b.Fields["scope"]
-				if b.Status == StatusValid && !scoped && b.Fields["method"] != "tsa" && b.Index > start && !used[b.Index] {
-					eligible = append(eligible, b)
-				}
-			}
-		}
-		out := matchStep(s, eligible, qualifies)
-		outcomes = append(outcomes, out)
-		done := infinity
-		if out.k != 0 {
-			done = out.k
-			if spec.Order != OrderPending {
-				done = max(out.k, prev)
-			}
-		}
-		usedBefore := map[int]bool{}
-		for k := range used {
-			usedBefore[k] = true
-		}
-		for _, a := range out.assigned {
-			line := s.Lines[a.line]
-			res.satisfied = append(res.satisfied, Satisfaction{DeclaredBy: d, Step: s.Step, Line: line.Line, Index: a.block})
-			used[a.block] = true
-			// SPEC 5.8.6: guide does not report a signer whose edges go only to pattern lines
-			if s.Step > 1 && spec.Order != OrderPending && a.block < prev && !(spec.Order == OrderGuide && !out.namedEdge[a.signer]) {
-				signer := ""
-				for _, b := range later {
-					if b.Index == a.block {
-						signer = b.Fields["signer"]
-						break
-					}
-				}
-				res.violations = append(res.violations, OrderViolation{DeclaredBy: d, Step: s.Step, Line: line.Line, Index: a.block, Method: line.Method, Signer: signer, Order: spec.Order})
-			}
-		}
-		st := DeclarationStep{Step: s.Step, Any: s.Any, Need: out.need, Count: out.size, Complete: out.k != 0, Lines: []StepLine{}}
-		if out.k == 0 && firstIncomplete != 0 && spec.Order != OrderGuide {
-			st.BlockedBy = firstIncomplete
-		}
-		for j, l := range s.Lines {
-			sl := StepLine{Line: l.Line, Blocks: []int{}}
-			for _, a := range out.assigned {
-				if a.line == j {
-					sl.Blocks = append(sl.Blocks, a.block)
-				}
-			}
-			sort.Ints(sl.Blocks)
-			st.Lines = append(st.Lines, sl)
-		}
-		res.steps = append(res.steps, st)
-		if out.k == 0 {
-			if firstIncomplete == 0 {
-				firstIncomplete = s.Step
-			}
-			assignedSigners := map[string]bool{}
-			filled := map[int]bool{}
-			for _, a := range out.assigned {
-				assignedSigners[a.signer] = true
-				filled[a.line] = true
-			}
-			for j, l := range s.Lines {
-				if filled[j] && lineCap(s, l) != infinity {
-					continue
-				}
-				rejected := []Rejection{}
-				for _, b := range later {
-					if assignedSigners[idOf(b.Fields)] || !targetMatches(l, b.Fields) {
-						continue
-					}
-					reason := rejectReason(b, l, usedBefore, start)
-					if reason == "" {
-						continue
-					}
-					rejected = append(rejected, Rejection{Index: b.Index, Reason: reason})
-					if reason == RejectRosterUnavailable {
-						addCause("a roster cannot be obtained")
-					}
-					if reason == RejectUnresolved && isUndeterminedCode(b.Code) {
-						if b.Code == KindOffline {
-							addCause("offline")
-						} else {
-							addCause("network failure")
-						}
-					}
-				}
-				blockedBy := 0
-				if firstIncomplete != s.Step && spec.Order != OrderGuide {
-					blockedBy = firstIncomplete
-				}
-				res.missing = append(res.missing, MissingRequirement{Requirement: l, Need: out.need - out.size, BlockedBy: blockedBy, Rejected: rejected})
-			}
-		}
-		prev = done
-	}
-
-	complete := !slices.ContainsFunc(outcomes, func(o stepOutcome) bool { return o.k == 0 })
-	switch {
-	case spec.Order == OrderStrict && len(res.violations) > 0:
-		res.status = AgreementViolated
-	case decl.Status == StatusUnresolved && isUndeterminedCode(decl.Code):
-		res.status = AgreementUndetermined
-		addCause("the declaring block was not checked (" + decl.Code + ")")
-	case complete:
-		res.status = AgreementComplete
-	case len(causes) > 0:
-		res.status = AgreementUndetermined
+	case "":
 	default:
-		res.status = AgreementPending
+		return f
 	}
+	if usedBefore[b.Index] {
+		return RejectBlocked
+	}
+	if b.Index <= start {
+		return RejectEarly
+	}
+	return ""
+}
 
-	if !complete {
-		idx := firstIncomplete - 1
-		linesOf := func(k int) []Requirement {
-			out := []Requirement{}
-			for _, m := range res.missing {
-				if m.Step == k+1 {
-					out = append(out, m.Requirement)
+func (e *declarationEval) evaluateStep(s RequireStep) {
+	start := e.decl.Index
+	if e.spec.Order == OrderPending {
+		start = e.prev
+	}
+	var eligible []agreementBlock
+	if start != infinity {
+		for _, b := range e.later {
+			_, scoped := b.Fields["scope"]
+			if b.Status == StatusValid && !scoped && b.Fields["method"] != "tsa" && b.Index > start && !e.used[b.Index] {
+				eligible = append(eligible, b)
+			}
+		}
+	}
+	out := matchStep(s, eligible, e.qualifies)
+	e.outcomes = append(e.outcomes, out)
+	done := infinity
+	if out.k != 0 {
+		done = out.k
+		if e.spec.Order != OrderPending {
+			done = max(out.k, e.prev)
+		}
+	}
+	usedBefore := maps.Clone(e.used)
+	e.recordAssignments(s, out)
+	e.res.steps = append(e.res.steps, e.stepDetail(s, out))
+	if out.k == 0 {
+		if e.firstIncomplete == 0 {
+			e.firstIncomplete = s.Step
+		}
+		e.recordMissing(s, out, usedBefore, start)
+	}
+	e.prev = done
+}
+
+func (e *declarationEval) recordAssignments(s RequireStep, out stepOutcome) {
+	d, order := e.decl.Index, e.spec.Order
+	for _, a := range out.assigned {
+		line := s.Lines[a.line]
+		e.res.satisfied = append(e.res.satisfied, Satisfaction{DeclaredBy: d, Step: s.Step, Line: line.Line, Index: a.block})
+		e.used[a.block] = true
+		// SPEC 5.8.6: guide does not report a signer whose edges go only to pattern lines
+		if s.Step > 1 && order != OrderPending && a.block < e.prev && !(order == OrderGuide && !out.namedEdge[a.signer]) {
+			signer := ""
+			if i := slices.IndexFunc(e.later, func(b agreementBlock) bool { return b.Index == a.block }); i >= 0 {
+				signer = e.later[i].Fields["signer"]
+			}
+			e.res.violations = append(e.res.violations, OrderViolation{DeclaredBy: d, Step: s.Step, Line: line.Line, Index: a.block, Method: line.Method, Signer: signer, Order: order})
+		}
+	}
+}
+
+func (e *declarationEval) stepDetail(s RequireStep, out stepOutcome) DeclarationStep {
+	st := DeclarationStep{Step: s.Step, Any: s.Any, Need: out.need, Count: out.size, Complete: out.k != 0, Lines: []StepLine{}}
+	if out.k == 0 && e.firstIncomplete != 0 && e.spec.Order != OrderGuide {
+		st.BlockedBy = e.firstIncomplete
+	}
+	for j, l := range s.Lines {
+		sl := StepLine{Line: l.Line, Blocks: []int{}}
+		for _, a := range out.assigned {
+			if a.line == j {
+				sl.Blocks = append(sl.Blocks, a.block)
+			}
+		}
+		sort.Ints(sl.Blocks)
+		st.Lines = append(st.Lines, sl)
+	}
+	return st
+}
+
+func (e *declarationEval) recordMissing(s RequireStep, out stepOutcome, usedBefore map[int]bool, start int) {
+	assignedSigners := map[string]bool{}
+	filled := map[int]bool{}
+	for _, a := range out.assigned {
+		assignedSigners[a.signer] = true
+		filled[a.line] = true
+	}
+	blockedBy := 0
+	if e.firstIncomplete != s.Step && e.spec.Order != OrderGuide {
+		blockedBy = e.firstIncomplete
+	}
+	for j, l := range s.Lines {
+		if filled[j] && lineCap(s, l) != infinity {
+			continue
+		}
+		rejected := []Rejection{}
+		for _, b := range e.later {
+			if assignedSigners[idOf(b.Fields)] || !targetMatches(l, b.Fields) {
+				continue
+			}
+			reason := e.rejectReason(b, l, usedBefore, start)
+			if reason == "" {
+				continue
+			}
+			rejected = append(rejected, Rejection{Index: b.Index, Reason: reason})
+			if reason == RejectRosterUnavailable {
+				e.addCause("a roster cannot be obtained")
+			}
+			if reason == RejectUnresolved && isUndeterminedCode(b.Code) {
+				if b.Code == KindOffline {
+					e.addCause("offline")
+				} else {
+					e.addCause("network failure")
 				}
 			}
-			return out
 		}
-		left := func(o stepOutcome) int {
-			if o.k != 0 {
-				return 0
+		e.res.missing = append(e.res.missing, MissingRequirement{Requirement: l, Need: out.need - out.size, BlockedBy: blockedBy, Rejected: rejected})
+	}
+}
+
+func (e *declarationEval) complete() bool {
+	return !slices.ContainsFunc(e.outcomes, func(o stepOutcome) bool { return o.k == 0 })
+}
+
+func (e *declarationEval) decideStatus() {
+	switch {
+	case e.spec.Order == OrderStrict && len(e.res.violations) > 0:
+		e.res.status = AgreementViolated
+	case e.decl.Status == StatusUnresolved && isUndeterminedCode(e.decl.Code):
+		e.res.status = AgreementUndetermined
+		e.addCause("the declaring block was not checked (" + e.decl.Code + ")")
+	case e.complete():
+		e.res.status = AgreementComplete
+	case len(e.causes) > 0:
+		e.res.status = AgreementUndetermined
+	default:
+		e.res.status = AgreementPending
+	}
+}
+
+func (e *declarationEval) nextStep() *NextStep {
+	if e.complete() {
+		return nil
+	}
+	idx := e.firstIncomplete - 1
+	linesOf := func(k int) []Requirement {
+		out := []Requirement{}
+		for _, m := range e.res.missing {
+			if m.Step == k+1 {
+				out = append(out, m.Requirement)
 			}
-			return o.need - o.size
 		}
-		n := &NextStep{DeclaredBy: d, Step: idx + 1, Need: left(outcomes[idx]), Candidates: linesOf(idx), Later: []LaterStep{}}
-		for j, s := range spec.Steps[idx+1:] {
-			n.Later = append(n.Later, LaterStep{Step: s.Step, Need: left(outcomes[idx+1+j]), Lines: linesOf(idx + 1 + j)})
+		return out
+	}
+	left := func(o stepOutcome) int {
+		if o.k != 0 {
+			return 0
 		}
-		res.next = n
+		return o.need - o.size
 	}
-	if res.status == AgreementUndetermined {
-		res.detail = strings.Join(causes, "; ")
+	n := &NextStep{DeclaredBy: e.decl.Index, Step: idx + 1, Need: left(e.outcomes[idx]), Candidates: linesOf(idx), Later: []LaterStep{}}
+	for j, s := range e.spec.Steps[idx+1:] {
+		n.Later = append(n.Later, LaterStep{Step: s.Step, Need: left(e.outcomes[idx+1+j]), Lines: linesOf(idx + 1 + j)})
 	}
-	return res
+	return n
 }
 
 var agreementRank = map[string]int{AgreementComplete: 0, AgreementPending: 1, AgreementUndetermined: 2, AgreementUnsupported: 3, AgreementViolated: 4}

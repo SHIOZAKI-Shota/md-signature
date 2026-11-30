@@ -67,7 +67,7 @@ func TestHumanOutputEscapesDocumentText(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf := captureStdout(t)
-	_ = runVerify(&verifyOptions{offline: true}, []string{file})
+	_ = runVerify(&verifyOptions{networkOptions: networkOptions{offline: true}}, []string{file})
 	assertPrintable(t, buf.String())
 	if !strings.Contains(buf.String(), `x\u{001B}[1G`) {
 		t.Fatalf("role is not shown escaped:\n%s", buf.String())

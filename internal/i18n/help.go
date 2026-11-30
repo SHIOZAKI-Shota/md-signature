@@ -32,6 +32,20 @@ var helpJA = map[string]string{
   mdsig completion zsh --help                 # Tab 補完の設定方法を表示`,
 	"flag.mdsig --lang": "表示言語：en または ja",
 
+	// --- flags shared by several commands (flag.--<name>)
+	"flag.--method":          "鍵の公開方法：git-hosting、dns、tofu、pgp、directory のいずれか",
+	"flag.--key":             "OpenSSH 形式の Ed25519 秘密鍵ファイル（既定：ssh-agent、次に ~/.ssh/id_ed25519）",
+	"flag.--selector":        "dns のみ：DNS のセレクタ",
+	"flag.--local-user":      "pgp のみ：gpg で署名に使用する鍵（フィンガープリントまたはユーザ ID。既定：gpg の既定の鍵）",
+	"flag.--pgp-key":         "pgp のみ：gpg を使用せず直接署名する ASCII armor 形式の OpenPGP 秘密鍵ファイル",
+	"flag.--offline":         "ネットワークを使用しない（tofu、ローカルのキーリングにある pgp、tsa ブロックは検証可能）",
+	"flag.--fetch-resources": "https:// のリソースを取得してハッシュを検証（文書を検証していることがサーバに伝わる）",
+	"flag.--no-revocation":   "撤回リストを取得しない",
+	"flag.--keyserver":       "pgp のみ：鍵を検索する https:// のキーサーバ（既定：https://keys.openpgp.org）。メールアドレスを確認するキーサーバを指定すること",
+	"flag.--key-directory":   "directory のみ：追加で信頼する https:// の鍵ディレクトリ（繰り返し指定可。mdsig directory trust を参照）",
+	"flag.--tsa-root":        "タイムスタンプトークンの検証で追加で信頼するルート証明書（PEM または DER のファイル。繰り返し指定可）",
+	"flag.--reason":          "理由（自由記述）",
+
 	// --- sign
 	"short.sign": "Markdown ファイルに署名（署名済みのファイルには連署）",
 	"long.sign": `Markdown ファイルの末尾に署名ブロックを追記します。ファイルに署名がある場合、
@@ -43,17 +57,10 @@ var helpJA = map[string]string{
   mdsig sign contract.md -m directory -s alice@example.com --tsa
   mdsig sign contract.md -m pgp -u alice@example.com
   mdsig sign contract.md -s github.com/bob --require "git-hosting:github.com/carol role=approver"`,
-	"flag.sign --method":         "鍵の公開方法：git-hosting、dns、tofu、pgp、directory のいずれか",
 	"flag.sign --signer":         "署名者 ID：github.com/alice、example.com、bob@laptop、alice@example.com など（必須。pgp では鍵のメールアドレスが既定）",
-	"flag.sign --key":            "OpenSSH 形式の Ed25519 秘密鍵ファイル（既定：ssh-agent、次に ~/.ssh/id_ed25519）",
-	"flag.sign --selector":       "dns のみ：DNS のセレクタ",
-	"flag.sign --local-user":     "pgp のみ：gpg で署名に使用する鍵（フィンガープリントまたはユーザ ID。既定：gpg の既定の鍵）",
-	"flag.sign --pgp-key":        "pgp のみ：gpg を使用せず直接署名する ASCII armor 形式の OpenPGP 秘密鍵ファイル",
 	"flag.sign --role":           "役割：author、reviewer、approver、witness、または [a-z0-9][a-z0-9._-]* に一致する任意の語",
 	"flag.sign --display-name":   "署名欄に示す自己申告の表示名（64文字以内）",
-	"flag.sign --reason":         "署名の理由（自由記述）",
 	"flag.sign --tsa":            "署名の後に RFC 3161 タイムスタンプの tsa ブロックを追記（URL の既定は http://ts.ssl.com。別の時刻認証局は --tsa=URL で指定）",
-	"flag.sign --tsa-root":       "タイムスタンプトークンの検証で追加で信頼するルート証明書（PEM または DER のファイル。繰り返し指定可）",
 	"flag.sign --stdout":         "ファイルを変更せず、署名済みの文書を stdout に出力",
 	"flag.sign --embed-key":      "dns、git-hosting、directory：公開鍵もブロックに書き込み、鍵の削除後も署名を確認できるようにする（directory では既定で書き込む）",
 	"flag.sign --no-embed-key":   "directory のみ：公開鍵をブロックに書き込まない",
@@ -75,16 +82,10 @@ var helpJA = map[string]string{
 	"example.verify": `  mdsig verify contract.md
   mdsig verify *.md --json
   mdsig verify contract.md --offline`,
-	"flag.verify --json":            "JSON の結果を stdout に出力",
-	"flag.verify --quiet":           "何も出力せず、終了コードのみ返す",
-	"flag.verify --offline":         "ネットワークを使用しない（tofu、ローカルのキーリングにある pgp、tsa ブロックは検証可能）",
-	"flag.verify --fetch-resources": "https:// のリソースを取得してハッシュを検証（文書を検証していることがサーバに伝わる）",
-	"flag.verify --no-revocation":   "撤回リストを取得しない",
-	"flag.verify --no-keyring":      "pgp のみ：ローカルの gpg キーリングを参照しない（WKD とキーサーバのみ）",
-	"flag.verify --accept-new-key":  "tofu のみ：保存済みの鍵と異なる鍵を受け入れ、保存済みの対応付けを置き換える",
-	"flag.verify --tsa-root":        "タイムスタンプトークンの検証で追加で信頼するルート証明書（PEM または DER のファイル。繰り返し指定可）",
-	"flag.verify --keyserver":       "pgp のみ：鍵を検索する https:// のキーサーバ（既定：https://keys.openpgp.org）。メールアドレスを確認するキーサーバを指定すること",
-	"flag.verify --key-directory":   "directory のみ：今回の実行に限り追加で信頼する https:// の鍵ディレクトリ（繰り返し指定可。mdsig directory trust を参照）",
+	"flag.verify --json":           "JSON の結果を stdout に出力",
+	"flag.verify --quiet":          "何も出力せず、終了コードのみ返す",
+	"flag.verify --no-keyring":     "pgp のみ：ローカルの gpg キーリングを参照しない（WKD とキーサーバのみ）",
+	"flag.verify --accept-new-key": "tofu のみ：保存済みの鍵と異なる鍵を受け入れ、保存済みの対応付けを置き換える",
 
 	// --- inspect
 	"short.inspect": "署名チェーンとすべてのフィールドを表示（ネットワーク不使用）",
@@ -106,37 +107,24 @@ var helpJA = map[string]string{
 リストは、署名の revocation_url が示す場所で公開してください。`,
 	"example.revoke": `  mdsig revoke contract.md --list revoked.md -s github.com/alice
   mdsig revoke contract.md --list revoked.md -s github.com/alice --index 2`,
-	"flag.revoke --list":       "撤回リストのファイル（存在しない場合は作成。必須）",
-	"flag.revoke --method":     "鍵の公開方法：git-hosting、dns、tofu、pgp、directory のいずれか",
-	"flag.revoke --signer":     "撤回する署名の署名者 ID（必須。pgp では鍵のメールアドレスが既定）",
-	"flag.revoke --key":        "OpenSSH 形式の Ed25519 秘密鍵ファイル（既定：ssh-agent、次に ~/.ssh/id_ed25519）",
-	"flag.revoke --selector":   "dns のみ：DNS のセレクタ",
-	"flag.revoke --local-user": "pgp のみ：gpg でリストの署名に使用する鍵（フィンガープリントまたはユーザ ID。既定：gpg の既定の鍵）",
-	"flag.revoke --pgp-key":    "pgp のみ：gpg を使用せずリストに直接署名する ASCII armor 形式の OpenPGP 秘密鍵ファイル",
-	"flag.revoke --index":      "<file> の署名 #n のみを撤回（既定：その署名者のすべての署名）",
+	"flag.revoke --list":   "撤回リストのファイル（存在しない場合は作成。必須）",
+	"flag.revoke --signer": "撤回する署名の署名者 ID（必須。pgp では鍵のメールアドレスが既定）",
+	"flag.revoke --index":  "<file> の署名 #n のみを撤回（既定：その署名者のすべての署名）",
 
 	// --- serve
 	"short.serve": "HTTP で文書を検証（POST /v1/verify、POST /v1/tsa）",
 	"example.serve": `  mdsig serve
   mdsig serve --listen 127.0.0.1:8080 --allow-origin https://example.org`,
-	"flag.serve --listen":          "待ち受けるアドレス（host:port）",
-	"flag.serve --allow-origin":    "ブラウザから API を呼び出せる Web のオリジン（例：https://example.org。繰り返し指定可）",
-	"flag.serve --offline":         "ネットワークを使用しない",
-	"flag.serve --fetch-resources": "https:// のリソースを取得してハッシュを検証",
-	"flag.serve --no-revocation":   "撤回リストを取得しない",
-	"flag.serve --keyserver":       "pgp のみ：鍵を検索する https:// のキーサーバ（既定：https://keys.openpgp.org）",
-	"flag.serve --key-directory":   "directory のみ：追加で信頼する https:// の鍵ディレクトリ（繰り返し指定可。mdsig directory trust を参照）",
-	"flag.serve --tsa-root":        "タイムスタンプトークンの検証で追加で信頼するルート証明書（PEM または DER のファイル。繰り返し指定可）",
+	"flag.serve --listen":       "待ち受けるアドレス（host:port）",
+	"flag.serve --allow-origin": "ブラウザから API を呼び出せる Web のオリジン（例：https://example.org。繰り返し指定可）",
 
 	// --- timestamp
 	"short.timestamp": "以前のタイムスタンプを含むファイル全体にタイムスタンプブロックを追記（SPEC 4.6）",
 	"example.timestamp": `  mdsig timestamp contract.md
   mdsig timestamp contract.md --hash sha512 --reason renewal`,
-	"flag.timestamp --tsa":      "RFC 3161 時刻認証局の URL",
-	"flag.timestamp --hash":     "インプリントとブロックのハッシュ：sha256、または SHA-256 より長く保つ更新には sha512",
-	"flag.timestamp --reason":   "理由（自由記述）",
-	"flag.timestamp --tsa-root": "タイムスタンプトークンの検証で追加で信頼するルート証明書（PEM または DER のファイル。繰り返し指定可）",
-	"flag.timestamp --stdout":   "ファイルを変更せず、結果を stdout に出力",
+	"flag.timestamp --tsa":    "RFC 3161 時刻認証局の URL",
+	"flag.timestamp --hash":   "インプリントとブロックのハッシュ：sha256、または SHA-256 より長く保つ更新には sha512",
+	"flag.timestamp --stdout": "ファイルを変更せず、結果を stdout に出力",
 
 	// --- directory
 	"short.directory":              "鍵ディレクトリの管理（SPEC 4.7）",
@@ -149,7 +137,6 @@ var helpJA = map[string]string{
   mdsig directory register --email alice@example.com -k ~/.ssh/mdsig_ed25519 --label laptop`,
 	"flag.directory register --email":     "鍵を公開するメールアドレス（必須）",
 	"flag.directory register --directory": "登録先の鍵ディレクトリ（既定：アドレスのドメインが _mdsig で指定するもの、なければ https://keys.mdsig.dev）",
-	"flag.directory register --key":       "OpenSSH 形式の Ed25519 秘密鍵ファイル（既定：ssh-agent、次に ~/.ssh/id_ed25519）",
 	"flag.directory register --label":     "鍵の名前。鍵ディレクトリに送信する（表示するかどうかはディレクトリによる）",
 	"short.directory remove":              "鍵ディレクトリに鍵の削除を依頼（メールで確認、または --with-key で即時）",
 	"example.directory remove": `  mdsig directory remove --email alice@example.com
@@ -166,15 +153,9 @@ var helpJA = map[string]string{
 	"short.known remove":     "署名者の保存済みの鍵を削除",
 
 	// --- render
-	"short.render":                  "文書を検証し、本文と署名欄を HTML で出力",
-	"example.render":                `  mdsig render contract.md -o contract.html`,
-	"flag.render --out":             "出力する HTML ファイル（既定：stdout）",
-	"flag.render --offline":         "ネットワークを使用しない",
-	"flag.render --fetch-resources": "https:// のリソースを取得してハッシュを検証",
-	"flag.render --no-revocation":   "撤回リストを取得しない",
-	"flag.render --keyserver":       "pgp のみ：鍵を検索する https:// のキーサーバ",
-	"flag.render --key-directory":   "directory のみ：今回の実行に限り追加で信頼する https:// の鍵ディレクトリ（繰り返し指定可）",
-	"flag.render --tsa-root":        "タイムスタンプトークンの検証で追加で信頼するルート証明書（繰り返し指定可）",
+	"short.render":      "文書を検証し、本文と署名欄を HTML で出力",
+	"example.render":    `  mdsig render contract.md -o contract.html`,
+	"flag.render --out": "出力する HTML ファイル（既定：stdout）",
 
 	// --- require, member-record
 	"short.require":         "require の値の操作",

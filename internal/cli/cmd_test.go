@@ -176,7 +176,7 @@ func TestVerifyExitCodes(t *testing.T) {
 	if got := exitCode(runVerify(o, []string{ex("no-such-file.md"), ex("tampered.md")})); got != exitFail {
 		t.Errorf("4+1: %d", got)
 	}
-	o = &verifyOptions{quiet: true, offline: true}
+	o = &verifyOptions{networkOptions: networkOptions{offline: true}, quiet: true}
 	if got := exitCode(runVerify(o, []string{ex("pending-require.md")})); got != exitNetwork {
 		t.Errorf("offline pending: %d", got)
 	}
@@ -401,8 +401,7 @@ func TestSignRevokeFlow(t *testing.T) {
 	write("data.csv", "x,1\n")
 
 	revURL := "https://lists.example/alice.md"
-	sign := &signOptions{method: "tofu", signer: "alice@laptop", keyPath: p("alice"), scope: []string{"terms"}, require: []string{"tofu:bob@laptop role=approver"},
-		resources: []string{"data.csv"}, autoResources: true, expires: "30d", revocationURL: revURL}
+	sign := &signOptions{keyOptions: keyOptions{method: "tofu", signer: "alice@laptop", keyPath: p("alice")}, scope: []string{"terms"}, require: []string{"tofu:bob@laptop role=approver"}, resources: []string{"data.csv"}, autoResources: true, expires: "30d", revocationURL: revURL}
 	if err := runSign(sign, p("doc.md")); err != nil {
 		t.Fatal(err, errb.String())
 	}
@@ -412,10 +411,10 @@ func TestSignRevokeFlow(t *testing.T) {
 			t.Errorf("missing %q:\n%s", want, signed)
 		}
 	}
-	if c := exitCode(runSign(&signOptions{method: "tofu", signer: "x", keyPath: p("alice"), resources: []string{"nope.png"}}, p("doc.md"))); c != exitIO {
+	if c := exitCode(runSign(&signOptions{keyOptions: keyOptions{method: "tofu", signer: "x", keyPath: p("alice")}, resources: []string{"nope.png"}}, p("doc.md"))); c != exitIO {
 		t.Errorf("missing resource: %d", c)
 	}
-	if c := exitCode(runSign(&signOptions{method: "tofu", signer: "x", keyPath: p("alice"), scope: []string{"nope"}}, p("doc.md"))); c != exitUsage {
+	if c := exitCode(runSign(&signOptions{keyOptions: keyOptions{method: "tofu", signer: "x", keyPath: p("alice")}, scope: []string{"nope"}}, p("doc.md"))); c != exitUsage {
 		t.Errorf("unknown section: %d", c)
 	}
 
@@ -439,21 +438,21 @@ func TestSignRevokeFlow(t *testing.T) {
 	if c := exitCode(runVerify(unpublished(), []string{p("doc.md")})); c != exitPending {
 		t.Fatalf("pending: %d", c)
 	}
-	if err := runSign(&signOptions{method: "tofu", signer: "bob@laptop", keyPath: p("bob"), role: "approver"}, p("doc.md")); err != nil {
+	if err := runSign(&signOptions{keyOptions: keyOptions{method: "tofu", signer: "bob@laptop", keyPath: p("bob")}, role: "approver"}, p("doc.md")); err != nil {
 		t.Fatal(err)
 	}
 	if c := exitCode(runVerify(unpublished(), []string{p("doc.md")})); c != exitOK {
 		t.Fatalf("complete: %d", c)
 	}
 
-	if c := exitCode(runRevoke(&revokeOptions{list: p("rev.md"), method: "tofu", signer: "alice@laptop", keyPath: p("bob")}, p("doc.md"))); c != exitUsage {
+	if c := exitCode(runRevoke(&revokeOptions{keyOptions: keyOptions{method: "tofu", signer: "alice@laptop", keyPath: p("bob")}, list: p("rev.md")}, p("doc.md"))); c != exitUsage {
 		t.Errorf("wrong key: %d", c)
 	}
 	if _, err := os.Stat(p("rev.md")); err == nil {
 		t.Error("list written despite the wrong key")
 	}
 	errb.Reset()
-	if err := runRevoke(&revokeOptions{list: p("rev.md"), method: "tofu", signer: "alice@laptop", keyPath: p("alice")}, p("doc.md")); err != nil {
+	if err := runRevoke(&revokeOptions{keyOptions: keyOptions{method: "tofu", signer: "alice@laptop", keyPath: p("alice")}, list: p("rev.md")}, p("doc.md")); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(errb.String(), revURL) {
@@ -464,7 +463,7 @@ func TestSignRevokeFlow(t *testing.T) {
 	if strings.Contains(list, "revocation_url") || strings.Count(list, "revoked: sha256:") != 1 {
 		t.Fatalf("list:\n%s", list)
 	}
-	if err := runRevoke(&revokeOptions{list: p("rev.md"), method: "tofu", signer: "alice@laptop", keyPath: p("alice"), index: 1}, p("doc.md")); err != nil {
+	if err := runRevoke(&revokeOptions{keyOptions: keyOptions{method: "tofu", signer: "alice@laptop", keyPath: p("alice")}, list: p("rev.md"), index: 1}, p("doc.md")); err != nil {
 		t.Fatal(err)
 	}
 	b, _ = os.ReadFile(p("rev.md"))
@@ -480,7 +479,7 @@ func TestSignRevokeFlow(t *testing.T) {
 	if c := exitCode(runVerify(o, []string{p("doc.md")})); c != exitOK {
 		t.Fatalf("--no-revocation: %d", c)
 	}
-	if c := exitCode(runRevoke(&revokeOptions{list: p("rev.md"), method: "tofu", signer: "alice@laptop", keyPath: p("alice"), index: 2}, p("doc.md"))); c != exitUsage {
+	if c := exitCode(runRevoke(&revokeOptions{keyOptions: keyOptions{method: "tofu", signer: "alice@laptop", keyPath: p("alice")}, list: p("rev.md"), index: 2}, p("doc.md"))); c != exitUsage {
 		t.Errorf("index of other signer: %d", c)
 	}
 }

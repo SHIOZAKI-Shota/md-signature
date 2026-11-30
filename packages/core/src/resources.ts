@@ -2,6 +2,7 @@ import { sha256 } from "./crypto.ts";
 import { concat, toHex } from "./encoding.ts";
 import { parseListLine } from "./listline.ts";
 import { linesWithFence } from "./parser.ts";
+import { MAX_RESOURCE_BYTES } from "./registry.ts";
 
 export interface ResourceEntry {
   hash: string;
@@ -117,7 +118,6 @@ export async function formatResources(items: { ref: string; bytes: Uint8Array }[
   return lines.join("\n");
 }
 
-export const MAX_RESOURCE_BYTES = 50 * 1024 * 1024;
 
 export async function fetchResource(url: string, fetchFn: typeof fetch = globalThis.fetch, maxBytes = MAX_RESOURCE_BYTES): Promise<Uint8Array> {
   if (!/^https:\/\//i.test(url)) throw new Error("only https:// URLs are fetched");

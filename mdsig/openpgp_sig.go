@@ -337,3 +337,15 @@ func readSignaturePacket(b []byte) (*pgpSignature, error) {
 	}
 	return parseSignature(packets[0].body)
 }
+
+func pgpSignatureAlgorithm(packet []byte) string {
+	ps, err := readPackets(packet)
+	if err != nil || len(ps) != 1 || ps[0].tag != 2 {
+		return ""
+	}
+	sig, err := parseSignature(ps[0].body)
+	if err != nil {
+		return ""
+	}
+	return pgpAlgoNames[sig.pubAlgo]
+}

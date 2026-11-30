@@ -20,19 +20,16 @@ import (
 )
 
 type verifyOptions struct {
-	json, quiet, offline         bool
-	fetchResources, noRevocation bool
-	noKeyring                    bool
-	pgpKeyring                   func(ctx context.Context, fpr string) ([]byte, error)
-	resolvers                    map[string]mdsig.Resolver
-	fetchClient                  *http.Client
-	now                          time.Time
-	keyserver                    string
-	keyDirectories               []string
-	tsaRoots                     []string
-	acceptNewKey                 bool
-	lookupTXT                    func(ctx context.Context, name string) ([]string, error)
-	dohEndpoints                 []string
+	networkOptions
+	json, quiet  bool
+	noKeyring    bool
+	pgpKeyring   func(ctx context.Context, fpr string) ([]byte, error)
+	resolvers    map[string]mdsig.Resolver
+	fetchClient  *http.Client
+	now          time.Time
+	acceptNewKey bool
+	lookupTXT    func(ctx context.Context, name string) ([]string, error)
+	dohEndpoints []string
 }
 
 func newVerifyCmd() *cobra.Command {
@@ -56,14 +53,9 @@ Exit codes: 0 all valid, 1 verification failed, 2 usage error,
 	}
 	c.Flags().BoolVar(&o.json, "json", false, "print a JSON result to stdout")
 	c.Flags().BoolVarP(&o.quiet, "quiet", "q", false, "no output; exit code only")
-	c.Flags().BoolVar(&o.offline, "offline", false, "do not use the network (tofu, pgp from the local keyring, and tsa blocks can still be checked)")
-	c.Flags().BoolVar(&o.fetchResources, "fetch-resources", false, "fetch https:// resources and check their hashes (tells the server the document is being verified)")
-	c.Flags().BoolVar(&o.noRevocation, "no-revocation", false, "do not fetch revocation lists")
+	o.networkOptions.addFlags(c.Flags())
 	c.Flags().BoolVar(&o.noKeyring, "no-keyring", false, "pgp only: do not look in the local gpg keyring (WKD and keyserver only)")
 	c.Flags().BoolVar(&o.acceptNewKey, "accept-new-key", false, "tofu only: accept a key that differs from the stored one and replace the stored binding")
-	c.Flags().StringArrayVar(&o.tsaRoots, "tsa-root", nil, "also trust this root certificate when checking a timestamp token (PEM or DER file; repeatable)")
-	c.Flags().StringVar(&o.keyserver, "keyserver", "", "pgp only: https:// keyserver to look keys up on (default "+mdsig.DefaultKeyserver+"); use one that confirms email addresses")
-	c.Flags().StringArrayVar(&o.keyDirectories, "key-directory", nil, "directory only: also trust this https:// key directory for this run (repeatable; see mdsig directory trust)")
 	return c
 }
 
@@ -176,14 +168,7 @@ type verifyEnv struct {
 }
 
 func newVerifyEnv(o *verifyOptions) (*verifyEnv, error) {
-	tsaRoots, err := mdsig.LoadTSARoots(o.tsaRoots)
-	if err != nil {
-		return nil, exitf(exitUsage, "%s", i18n.T("tsa.bad_root", err))
-	}
-	if o.keyserver != "" && !mdsig.IsValidRevocationURL(o.keyserver) {
-		return nil, exitf(exitUsage, "%s", i18n.T("verify.bad_keyserver", o.keyserver))
-	}
-	keyDirs, err := trustedDirectories(o.keyDirectories)
+	tsaRoots, keyDirs, err := o.load()
 	if err != nil {
 		return nil, err
 	}

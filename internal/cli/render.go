@@ -39,12 +39,7 @@ func newRenderCmd() *cobra.Command {
 	}
 	f := c.Flags()
 	f.StringVarP(&o.out, "out", "o", "", "output HTML file (default: stdout)")
-	f.BoolVar(&o.offline, "offline", false, "do not use the network")
-	f.BoolVar(&o.fetchResources, "fetch-resources", false, "fetch https:// resources and check their hashes")
-	f.BoolVar(&o.noRevocation, "no-revocation", false, "do not fetch revocation lists")
-	f.StringVar(&o.keyserver, "keyserver", "", "pgp only: https:// keyserver to look keys up on")
-	f.StringArrayVar(&o.keyDirectories, "key-directory", nil, "directory only: also trust this https:// key directory for this run (repeatable)")
-	f.StringArrayVar(&o.tsaRoots, "tsa-root", nil, "also trust this root certificate when checking a timestamp token (repeatable)")
+	o.networkOptions.addFlags(f)
 	return c
 }
 

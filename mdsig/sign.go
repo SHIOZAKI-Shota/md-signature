@@ -55,6 +55,8 @@ type SignResult struct {
 	Fields   map[string]string
 	Previous int
 	TSABlock string
+	// openpgp: rsa, ecdsa, eddsa-legacy, or ed25519
+	PGPAlgorithm string
 }
 
 type SignError struct{ Msg string }
@@ -127,7 +129,11 @@ func SignDocument(ctx context.Context, text string, o SignOptions) (*SignResult,
 		if err != nil {
 			return nil, err
 		}
-		return p.complete(ctx, sig, nil)
+		r, err := p.complete(ctx, sig, nil)
+		if err == nil {
+			r.PGPAlgorithm = pgpSignatureAlgorithm(sig)
+		}
+		return r, err
 	default:
 		sig, err := o.Signer.Sign(p.Payload)
 		if err != nil {
@@ -208,11 +214,51 @@ func wantsUserVerification(chain []*ParsedBlock, method, signer string) bool {
 
 // PrepareSignature builds the block for key without signing; o.Signer, o.WebAuthn, and o.PGP are ignored
 func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSignature, error) {
+	doc, err := checkSignable(text, o.Force)
+	if err != nil {
+		return nil, err
+	}
+	ts, err := checkSignOptions(o)
+	if err != nil {
+		return nil, err
+	}
+	fields, err := keyFields(key, o)
+	if err != nil {
+		return nil, err
+	}
+	if err := addStatementFields(fields, o, ts); err != nil {
+		return nil, err
+	}
+	if err := addHashField(fields, text); err != nil {
+		return nil, err
+	}
+	for _, k := range orderedKeys(fields) {
+		if e := validateKey(k); e != "" {
+			return nil, &ValueError{Msg: e}
+		}
+		if e := validateValue(fields[k], listKeys[k]); e != "" {
+			return nil, &ValueError{Msg: k + ": " + e}
+		}
+	}
+	uv := o.UserVerification
+	if uv == "" {
+		uv = UserVerificationPreferred
+		if key.Alg == "webauthn-es256" && wantsUserVerification(doc.Chain, o.Method, fields["signer"]) {
+			uv = UserVerificationRequired
+		}
+	}
+	payload := SignedPayload(fields)
+	challenge := sha256.Sum256(payload)
+	return &PreparedSignature{Fields: fields, Payload: payload, Challenge: challenge[:], UserVerification: uv, text: text, opts: o, key: key, previous: len(doc.Chain)}, nil
+}
+
+// SPEC 7: the chain must end the file and be well formed before a block is appended to it
+func checkSignable(text string, force bool) (*ParsedDocument, error) {
 	if !utf8.ValidString(text) {
 		return nil, errNotUTF8
 	}
 	doc := ParseDocument(text)
-	if len(doc.Chain) == 0 && doc.StrayMarker && !o.Force {
+	if len(doc.Chain) == 0 && doc.StrayMarker && !force {
 		return nil, &SignError{Msg: fmt.Sprintf("line %d: found an md-signature block that is followed by unsigned content. "+
 			"Co-signing would endorse text the earlier signer never signed. Use force to sign the whole file as a new document.", doc.StrayMarkerLine)}
 	}
@@ -220,14 +266,17 @@ func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSign
 	if doc.UnclosedFence {
 		return nil, &SignError{Msg: "the body ends inside an open code fence; close the fence before signing, or every signature block would be shown as code"}
 	}
-	if !o.Force {
+	if !force {
 		for _, b := range doc.Chain {
 			if len(b.Errors) > 0 {
 				return nil, &SignError{Msg: fmt.Sprintf("existing signature #%d is malformed: %s", b.Index, strings.Join(b.Errors, "; "))}
 			}
 		}
 	}
+	return doc, nil
+}
 
+func checkSignOptions(o SignOptions) (string, error) {
 	ts := o.TS
 	if ts == "" {
 		now := time.Now
@@ -237,22 +286,25 @@ func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSign
 		ts = NowTS(now())
 	}
 	if !tsRe.MatchString(ts) {
-		return nil, &ValueError{Msg: fmt.Sprintf("ts must be YYYY-MM-DDTHH:MM:SSZ, got %q", ts)}
+		return "", &ValueError{Msg: fmt.Sprintf("ts must be YYYY-MM-DDTHH:MM:SSZ, got %q", ts)}
 	}
 	if o.Expires != "" && !IsValidTimestamp(o.Expires) {
-		return nil, &ValueError{Msg: fmt.Sprintf("expires must be YYYY-MM-DDTHH:MM:SSZ, got %q", o.Expires)}
+		return "", &ValueError{Msg: fmt.Sprintf("expires must be YYYY-MM-DDTHH:MM:SSZ, got %q", o.Expires)}
 	}
 	if o.RevocationURL != "" && !IsValidRevocationURL(o.RevocationURL) {
-		return nil, &ValueError{Msg: "revocation URL must be https://"}
+		return "", &ValueError{Msg: "revocation URL must be https://"}
 	}
 	for k := range o.Extra {
 		if !isExtensionKey(k) {
-			return nil, &ValueError{Msg: fmt.Sprintf("extra field %q must start with \"x_\"", k)}
+			return "", &ValueError{Msg: fmt.Sprintf("extra field %q must start with \"x_\"", k)}
 		}
 	}
+	return ts, nil
+}
 
+func keyFields(key SigningKey, o SignOptions) (map[string]string, error) {
 	alg := key.Alg
-	if alg != "ed25519" && alg != "webauthn-es256" && alg != "openpgp" {
+	if _, ok := algorithmKeyTypes[alg]; !ok {
 		return nil, &ValueError{Msg: fmt.Sprintf("unsupported key algorithm %q", alg)}
 	}
 	isPgp := alg == "openpgp"
@@ -263,7 +315,6 @@ func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSign
 		}
 		return nil, &ValueError{Msg: "method pgp needs an OpenPGP key"}
 	}
-	pub := key.PublicKey
 	if o.Method == "git-hosting" && isWebAuthn {
 		return nil, &ValueError{Msg: "git-hosting supports only Ed25519 SSH keys; use tofu or dns for passkeys"}
 	}
@@ -271,7 +322,7 @@ func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSign
 	if se := CheckSignerID(o.Method, signerID); se != "" {
 		return nil, &ValueError{Msg: fmt.Sprintf("%s, got %q", se, o.SignerID)}
 	}
-	fields := map[string]string{"v": SpecVersion, "method": o.Method, "signer": signerID}
+	fields := map[string]string{"v": SpecVersion, "method": o.Method, "signer": signerID, "alg": alg}
 	if o.Selector != "" {
 		if o.Method != "dns" {
 			return nil, &ValueError{Msg: "selector is only used with method dns"}
@@ -285,12 +336,12 @@ func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSign
 		if o.KeyFP != "" {
 			fields["key_fp"] = o.KeyFP
 		} else {
-			fields["key_fp"] = SSHFingerprint(pub)
+			fields["key_fp"] = SSHFingerprint(key.PublicKey)
 		}
 	}
 	// SPEC 4.7: directory blocks should carry a snapshot, so it is on unless turned off
 	embedKey := o.EmbedKey || (o.Method == "directory" && !o.OmitKeySnapshot)
-	if o.EmbedKey && o.Method != "dns" && o.Method != "git-hosting" && o.Method != "directory" {
+	if o.EmbedKey && !keySnapshotMethods[o.Method] {
 		return nil, &ValueError{Msg: "EmbedKey works with dns, git-hosting, and directory, not " + o.Method}
 	}
 	if o.Method == "tofu" || embedKey {
@@ -298,7 +349,7 @@ func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSign
 		if isWebAuthn {
 			kt = "es256"
 		}
-		fields["pubkey"] = kt + ":" + toBase64(pub)
+		fields["pubkey"] = kt + ":" + toBase64(key.PublicKey)
 	}
 	if isPgp {
 		if emails := key.Emails; len(emails) > 0 && !slices.Contains(emails, signerID) {
@@ -309,19 +360,23 @@ func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSign
 	if isWebAuthn {
 		fields["rp_id"] = key.RPID
 	}
+	return fields, nil
+}
+
+func addStatementFields(fields map[string]string, o SignOptions, ts string) error {
 	for k, v := range o.Extra {
 		fields[k] = v
 	}
 	if o.DisplayName != "" {
 		name, err := displayNameInput(o.DisplayName)
 		if err != nil {
-			return nil, &ValueError{Msg: err.Error()}
+			return &ValueError{Msg: err.Error()}
 		}
 		fields["display_name"] = name
 	}
 	if o.Role != "" {
 		if !isRole(o.Role) {
-			return nil, &ValueError{Msg: fmt.Sprintf("role must be one word ([a-z0-9][a-z0-9._-]*), got %q", o.Role)}
+			return &ValueError{Msg: fmt.Sprintf("%s, got %q", roleRule, o.Role)}
 		}
 		fields["role"] = o.Role
 	}
@@ -335,7 +390,7 @@ func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSign
 	if len(o.Scope) > 0 {
 		sc, ok := FormatScope(o.Scope)
 		if !ok {
-			return nil, &ValueError{Msg: fmt.Sprintf("invalid section id in scope %q (use [a-z0-9-]+)", strings.Join(o.Scope, ","))}
+			return &ValueError{Msg: fmt.Sprintf("invalid section id in scope %q (use [a-z0-9-]+)", strings.Join(o.Scope, ","))}
 		}
 		fields["scope"] = sc
 	}
@@ -348,51 +403,35 @@ func PrepareSignature(text string, key SigningKey, o SignOptions) (*PreparedSign
 		}
 		problems = append(problems, p.Hints...)
 		if len(problems) > 0 {
-			return nil, &ValueError{Msg: strings.Join(problems, "; ")}
+			return &ValueError{Msg: strings.Join(problems, "; ")}
 		}
 	}
 	if len(o.Resources) > 0 {
 		v, err := formatResources(o.Resources)
 		if err != nil {
-			return nil, &ValueError{Msg: "resources: " + err.Error()}
+			return &ValueError{Msg: "resources: " + err.Error()}
 		}
 		fields["resources"] = v
 	}
 	if o.RevocationURL != "" {
 		fields["revocation_url"] = o.RevocationURL
 	}
-	fields["alg"] = alg
+	return nil
+}
 
-	if sc, ok := fields["scope"]; ok {
-		in, _, se := scopedHashInput(normalizeNewlines(text), sc)
-		if se != nil {
-			return nil, &ValueError{Msg: se.Msg}
-		}
-		sum := sha256.Sum256([]byte(in))
-		fields["hash"] = "sha256:" + toHex(sum[:])
-	} else {
+func addHashField(fields map[string]string, text string) error {
+	sc, ok := fields["scope"]
+	if !ok {
 		fields["hash"] = normalizedHash(text)
+		return nil
 	}
-
-	for _, k := range orderedKeys(fields) {
-		if e := validateKey(k); e != "" {
-			return nil, &ValueError{Msg: e}
-		}
-		if e := validateValue(fields[k], listKeys[k]); e != "" {
-			return nil, &ValueError{Msg: k + ": " + e}
-		}
+	in, _, se := scopedHashInput(normalizeNewlines(text), sc)
+	if se != nil {
+		return &ValueError{Msg: se.Msg}
 	}
-
-	uv := o.UserVerification
-	if uv == "" {
-		uv = UserVerificationPreferred
-		if isWebAuthn && wantsUserVerification(doc.Chain, o.Method, signerID) {
-			uv = UserVerificationRequired
-		}
-	}
-	payload := SignedPayload(fields)
-	challenge := sha256.Sum256(payload)
-	return &PreparedSignature{Fields: fields, Payload: payload, Challenge: challenge[:], UserVerification: uv, text: text, opts: o, key: key, previous: len(doc.Chain)}, nil
+	sum := sha256.Sum256([]byte(in))
+	fields["hash"] = "sha256:" + toHex(sum[:])
+	return nil
 }
 
 func appendBlock(text string, previous int, fields map[string]string) (*SignResult, error) {
